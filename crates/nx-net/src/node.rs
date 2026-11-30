@@ -79,8 +79,10 @@ impl ConnectionGeneration {
     }
 }
 
-/// One encoded History frame tied to its writer generation, ready for rate admission.
-pub struct PreparedHistory {
+pub type PreparedHistory = PreparedFrame;
+
+/// Encoded bytes bound to the peer and connection generation used for negotiation.
+pub struct PreparedFrame {
     owner: Weak<StdMutex<TaskRegistry>>,
     addr: String,
     peer_id: NodeId,
@@ -88,7 +90,7 @@ pub struct PreparedHistory {
     generation: ConnectionGeneration,
     bytes: Vec<u8>,
 }
-impl PreparedHistory {
+impl PreparedFrame {
     pub fn encoded_len(&self) -> usize {
         self.bytes.len()
     }
@@ -371,6 +373,10 @@ impl NodeConfig {
 /// Node exit event (for runtime).
 #[derive(Debug, Clone)]
 pub enum NodeEvent {
+    GuestMessage {
+        topic: String,
+        payload: Vec<u8>,
+    },
     /// Protocol-7 sequenced replication and history exchange.
     HistoryReceived {
         from: NodeId,
@@ -378,7 +384,10 @@ pub enum NodeEvent {
         message: nx_sync::HistoryMessage,
     },
     /// received new operations from a peer.
-    OpsReceived { from: NodeId, ops: Vec<Op> },
+    OpsReceived {
+        from: NodeId,
+        ops: Vec<Op>,
+    },
 
     /// Peer requested operations from a known point.
     PullRequested {
@@ -1049,33 +1058,69 @@ impl Node {
         addr: &str,
         message: nx_sync::HistoryMessage,
     ) -> NetResult<PreparedHistory> {
-        let (writer, serialization_format, generation, peer_id) = {
+        self.prepare_frame(Some(addr), None, |format| {
+            crate::message::encode_history_frame(message, format)
+        })
+        .await
+    }
+
+    pub async fn prepare_guest_message(
+        &self,
+        id: &NodeId,
+        topic: String,
+        payload: Vec<u8>,
+    ) -> NetResult<PreparedFrame> {
+        crate::message::validate_guest_message(&topic, &payload)?;
+        self.prepare_frame(None, Some(id), |format| {
+            WireMessage {
+                kind: WireMessageKind::GuestMessage { topic, payload },
+            }
+            .to_bytes_with_format(format)
+        })
+        .await
+    }
+
+    async fn prepare_frame(
+        &self,
+        addr: Option<&str>,
+        id: Option<&NodeId>,
+        encode: impl FnOnce(SerializationFormat) -> NetResult<Vec<u8>>,
+    ) -> NetResult<PreparedFrame> {
+        let (addr, writer, serialization_format, generation, peer_id) = {
             let peers = self.peers.read().await;
-            let peer = peers
-                .get(addr)
-                .filter(|peer| peer.state == PeerState::Connected)
-                .ok_or_else(|| NetError::PeerDisconnected(addr.into()))?;
+            let entry = if let Some(addr) = addr {
+                peers
+                    .get_key_value(addr)
+                    .filter(|(_, peer)| peer.state == PeerState::Connected)
+            } else {
+                peers.iter().find(|(_, peer)| {
+                    peer.state == PeerState::Connected && peer.info.node_id.as_ref() == id
+                })
+            };
+            let (addr, peer) =
+                entry.ok_or_else(|| NetError::PeerDisconnected("no active connection".into()))?;
             let writer = peer
                 .writer
                 .as_ref()
-                .ok_or_else(|| NetError::PeerDisconnected(addr.into()))?;
+                .ok_or_else(|| NetError::PeerDisconnected(addr.clone()))?;
             let peer_id = peer
                 .info
                 .node_id
                 .clone()
-                .ok_or_else(|| NetError::PeerDisconnected(addr.into()))?;
+                .ok_or_else(|| NetError::PeerDisconnected(addr.clone()))?;
             (
+                addr.clone(),
                 Arc::downgrade(writer),
                 peer.serialization_format,
                 ConnectionGeneration(Arc::clone(&peer.instance)),
                 peer_id,
             )
         };
-        let bytes = crate::message::encode_history_frame(message, serialization_format)?;
+        let bytes = encode(serialization_format)?;
         validate_payload_len(bytes.len().saturating_sub(4), self.config.max_message_size)?;
         Ok(PreparedHistory {
             owner: Arc::downgrade(&self.tasks),
-            addr: addr.into(),
+            addr,
             peer_id,
             writer,
             generation,
@@ -1086,6 +1131,10 @@ impl Node {
     /// Send only on the generation used for encoding and rate admission.
     /// Duration is local writer/transport service time, never a round-trip sample.
     pub async fn send_prepared_history(&self, prepared: PreparedHistory) -> NetResult<Duration> {
+        self.send_prepared_frame(prepared).await
+    }
+
+    pub async fn send_prepared_frame(&self, prepared: PreparedFrame) -> NetResult<Duration> {
         self.send_prepared_history_with_timeout(prepared, self.config.socket_timeout)
             .await
     }
@@ -2325,6 +2374,13 @@ async fn read_messages(
         };
 
         let msg = match msg {
+            WireMessage {
+                kind: WireMessageKind::GuestMessage { topic, payload },
+            } => {
+                crate::message::validate_guest_message(&topic, &payload)?;
+                let _ = event_tx.try_send(NodeEvent::GuestMessage { topic, payload });
+                continue;
+            }
             WireMessage {
                 kind: WireMessageKind::History { message },
             } => {

@@ -2,7 +2,11 @@
 
 Two nodes use the same guest. A runs `run()` once and increments a GCounter.
 B subscribes to its exact key and logs a read of B's local CRDT in `on_remote_op`.
-No HTTP listener or topic messages are involved.
+No HTTP listener is involved. Reactive instances also log their first timer tick
+and data-peer transitions. To exercise binary messages, leave B running and start
+another instance with `--reactive`, a distinct datastore and `--peer` pointing
+to B. On a tick it queues one probe to a connected peer. A ready recipient logs
+`dashboard received binary probe` after verifying the topic and opaque bytes.
 
 From the repository root, build the CLI and the guest:
 

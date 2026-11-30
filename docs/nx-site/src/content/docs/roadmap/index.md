@@ -239,9 +239,9 @@ remains tracked under `v0.1.11`.
 
 **Registerable callbacks**:
 - [x] `on_remote_op(key, op_kind)` - new remote CRDT operation accepted locally for the subscribed key
-- [ ] `on_tick(ms)` - periodic timer
-- [ ] `on_peer_connected(node_id)` / `on_peer_disconnected(node_id)`
-- [ ] `on_message(topic, payload)` - explicit intra-cluster messages
+- [x] `on_tick(ms)` - periodic timer
+- [x] `on_peer_connected(node_id)` / `on_peer_disconnected(node_id)` - active data transports
+- [x] `on_message(topic, payload)` - explicit direct messages over protocol 10
 
 **Guest SDK**:
 - [x] Macro `nx_sdk::on_remote_op!` for exact-key registration

@@ -22,8 +22,8 @@ pub use control::{
 };
 pub use error::{BootstrapError, BootstrapResult, NetError, NetResult, NodeConfigError};
 pub use message::{
-    Message, MessageKind, PROTOCOL_VERSION, SerializationFormat, WireError, WireRetryPolicy,
-    history_frame_len,
+    MAX_GUEST_PAYLOAD, MAX_GUEST_TOPIC, Message, MessageKind, PROTOCOL_VERSION,
+    SerializationFormat, WireError, WireRetryPolicy, history_frame_len,
 };
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
@@ -33,7 +33,7 @@ pub use node::HistoryTrace;
 pub use node::read_wire_message_for_fuzzing;
 pub use node::{
     ConnectionGeneration, ControlTiming, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PEERS,
-    DEFAULT_SOCKET_TIMEOUT, Node, NodeConfig, NodeEvent, PreparedHistory,
+    DEFAULT_SOCKET_TIMEOUT, Node, NodeConfig, NodeEvent, PreparedFrame, PreparedHistory,
 };
 pub use peer::{
     ConnectionDirection, PeerConnectionInfo, PeerId, PeerIdentity, PeerIdentityVerification,

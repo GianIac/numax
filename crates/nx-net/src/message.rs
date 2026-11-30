@@ -5,7 +5,19 @@ use nx_sync::{NodeId, Op};
 use serde::{Deserialize, Serialize};
 
 /// Protocol version.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
+
+pub const MAX_GUEST_TOPIC: usize = 128;
+pub const MAX_GUEST_PAYLOAD: usize = 16 * 1024;
+
+pub(crate) fn validate_guest_message(topic: &str, payload: &[u8]) -> NetResult<()> {
+    if topic.is_empty() || topic.len() > MAX_GUEST_TOPIC || payload.len() > MAX_GUEST_PAYLOAD {
+        return Err(NetError::InvalidMessage(
+            "invalid guest message size".into(),
+        ));
+    }
+    Ok(())
+}
 
 const FORMAT_JSON: u8 = 0x01;
 const FORMAT_BINCODE: u8 = 0x02;
@@ -275,6 +287,10 @@ pub(crate) enum WireMessageKind {
         protocol_version: u32,
         selected_format: SerializationFormat,
         reply: crate::ControlReply,
+    },
+    GuestMessage {
+        topic: String,
+        payload: Vec<u8>,
     },
 }
 
@@ -615,6 +631,7 @@ impl TryFrom<WireMessage> for Message {
             WireMessageKind::BootstrapHello { .. }
             | WireMessageKind::BootstrapAck { .. }
             | WireMessageKind::History { .. }
+            | WireMessageKind::GuestMessage { .. }
             | WireMessageKind::ControlHello { .. }
             | WireMessageKind::ControlAck { .. } => {
                 return Err(NetError::InvalidMessage(
@@ -731,6 +748,32 @@ binary_deserializer!(deserialize_binary_wire_message, WireMessage);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guest_frame_roundtrips_both_codecs_and_enforces_exact_limits() {
+        let topic = "x".repeat(MAX_GUEST_TOPIC);
+        let payload = vec![255; MAX_GUEST_PAYLOAD];
+        assert!(validate_guest_message(&topic, &payload).is_ok());
+        for format in [SerializationFormat::Json, SerializationFormat::Bincode] {
+            let frame = WireMessage {
+                kind: WireMessageKind::GuestMessage {
+                    topic: topic.clone(),
+                    payload: payload.clone(),
+                },
+            };
+            let bytes = frame.to_bytes_with_format(format).unwrap();
+            assert_eq!(
+                u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize,
+                bytes.len() - 4
+            );
+            assert_eq!(
+                WireMessage::from_bytes_with_format(&bytes[4..]).unwrap(),
+                (format, frame)
+            );
+        }
+        assert!(validate_guest_message("", &[]).is_err());
+        assert!(validate_guest_message(&(topic + "x"), &[]).is_err());
+        assert!(validate_guest_message("x", &[0; MAX_GUEST_PAYLOAD + 1]).is_err());
+    }
     use super::*;
     use nx_sync::{OpId, OpKind};
 

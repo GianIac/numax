@@ -56,6 +56,76 @@ macro_rules! on_remote_op {
     };
 }
 
+#[doc(hidden)]
+pub fn read_event(len: u32) -> Option<crate::__alloc::vec::Vec<u8>> {
+    if len > 16384 {
+        return None;
+    }
+    let mut bytes = crate::__alloc::vec![0; len as usize];
+    let read = unsafe { crate::ffi::event_read(bytes.as_mut_ptr() as u32, len) };
+    (read == len as i32).then_some(bytes)
+}
+
+#[macro_export]
+macro_rules! on_tick {
+    ($period:expr, $handler:path) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn nx_tick_period_ms() -> u32 {
+            const { $period }
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn on_tick(elapsed: u64) {
+            $handler(elapsed);
+        }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __nx_peer_callback {
+    ($name:ident, $handler:path) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name(len: u32) {
+            if let Some(bytes) = $crate::events::read_event(len)
+                && let Ok(peer) = ::core::str::from_utf8(&bytes)
+            {
+                $handler(peer);
+            }
+        }
+    };
+}
+
+#[macro_export]
+macro_rules! on_peer_connected {
+    ($handler:path) => {
+        $crate::__nx_peer_callback!(on_peer_connected, $handler);
+    };
+}
+
+#[macro_export]
+macro_rules! on_peer_disconnected {
+    ($handler:path) => {
+        $crate::__nx_peer_callback!(on_peer_disconnected, $handler);
+    };
+}
+
+#[macro_export]
+macro_rules! on_message {
+    ($topic:expr, $handler:path) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn nx_message_topic() -> u64 {
+            let topic: &'static str = const { $topic };
+            ((topic.as_ptr() as u32 as u64) << 32) | topic.len() as u64
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn on_message(len: u32) {
+            if let Some(bytes) = $crate::events::read_event(len) {
+                $handler(const { $topic }, &bytes);
+            }
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

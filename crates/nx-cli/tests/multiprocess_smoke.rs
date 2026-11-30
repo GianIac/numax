@@ -532,6 +532,22 @@ fn reactive_dashboard_reads_remote_counter_on_second_node() {
         "[guest] dashboard:visits = 1",
     );
     drop(writer);
+    wait(
+        &mut subscriber,
+        "subscriber",
+        "[guest] dashboard disconnected:",
+    );
+    wait(&mut subscriber, "subscriber", "[guest] dashboard tick:");
+    let sender = spawn(
+        "sender",
+        &["--reactive", "--listen", &free_addr(), "--peer", &listen],
+    );
+    wait(
+        &mut subscriber,
+        "subscriber",
+        "[guest] dashboard received binary probe",
+    );
+    drop(sender);
     drop(subscriber);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -794,29 +810,50 @@ fn two_nx_run_processes_converge_distributed_counter() {
 #[ignore = "requires v0.1.5 nx binary, built distributed_counter.wasm and local TCP sockets"]
 fn different_protocol_versions_reject_connection_without_exchanging_ops() {
     for format in ["json", "bincode"] {
-        reject_previous_protocol(format);
+        reject_previous_protocol(format, nx_bin(), previous_nx_bin(), true);
     }
 }
 
-fn reject_previous_protocol(format: &str) {
+#[test]
+#[ignore = "requires v0.1.6 binary and compiled counter guest"]
+fn protocol_ten_rejects_released_protocol_nine() {
+    let binary = PathBuf::from(
+        std::env::var_os("NUMAX_PROTOCOL_9_BIN")
+            .expect("set NUMAX_PROTOCOL_9_BIN to the v0.1.6 binary"),
+    );
+    for format in ["json", "bincode"] {
+        reject_previous_protocol(format, nx_bin(), binary.clone(), false);
+        reject_previous_protocol(format, binary.clone(), nx_bin(), false);
+    }
+}
+
+fn reject_previous_protocol(
+    format: &str,
+    current_nx: PathBuf,
+    previous_nx: PathBuf,
+    check_migration: bool,
+) {
     let wasm = assert_counter_wasm_exists();
 
     let current_addr = free_addr();
     let previous_addr = free_addr();
     let current_data = temp_path("protocol-current");
-    let previous_data = temp_path("protocol-v0.1.5");
-    let current_nx = nx_bin();
-    let previous_nx = previous_nx_bin();
-
-    let current_node = Command::new(&current_nx)
+    let previous_data = temp_path("protocol-previous");
+    let mut listener = Command::new(&current_nx);
+    if check_migration {
+        listener
+            .args(["run"])
+            .arg(&wasm)
+            .arg("--peer")
+            .arg(&previous_addr);
+    } else {
+        listener.arg("run").arg(&wasm);
+    }
+    let current_node = listener
         .env("RUST_LOG", "nx_net=error")
         .env("NX_SERIALIZATION_FORMAT", format)
-        .arg("run")
-        .arg(&wasm)
         .arg("--listen")
         .arg(&current_addr)
-        .arg("--peer")
-        .arg(&previous_addr)
         .arg("--datastore-path")
         .arg(&current_data)
         .arg("--wait-before-run")
@@ -830,7 +867,14 @@ fn reject_previous_protocol(format: &str) {
         .spawn()
         .expect("spawn current protocol node");
 
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::net::TcpStream::connect(&current_addr).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "protocol listener did not start"
+        );
+        std::thread::yield_now();
+    }
 
     let previous_output = Command::new(&previous_nx)
         .env("RUST_LOG", "nx_net=error")
@@ -876,6 +920,11 @@ fn reject_previous_protocol(format: &str) {
         "neither node reported the protocol mismatch\ncurrent stdout:\n{current_stdout}\ncurrent stderr:\n{current_stderr}\nprevious stdout:\n{previous_stdout}\nprevious stderr:\n{previous_stderr}"
     );
     // The current schema prevents the old runtime from bypassing sequence tracking on downgrade.
+    if !check_migration {
+        std::fs::remove_dir_all(current_data).unwrap();
+        std::fs::remove_dir_all(previous_data).unwrap();
+        return;
+    }
     let downgraded = Command::new(&previous_nx)
         .arg("run")
         .arg(&wasm)

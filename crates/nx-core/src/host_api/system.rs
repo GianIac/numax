@@ -54,6 +54,8 @@ const HOST_CAPABILITIES: &[&str] = &[
     "module_id",
     "net_node_id",
     "net_peers",
+    "net_send_to",
+    "event_read",
     "random_bytes",
     "time_monotonic",
     "time_now",
@@ -382,6 +384,8 @@ mod tests {
         assert!(capabilities.contains("host_capabilities"));
         assert!(capabilities.contains("event_emit"));
         assert!(capabilities.contains("net_peers"));
+        assert!(capabilities.contains("net_send_to"));
+        assert!(capabilities.contains("event_read"));
         assert!(capabilities.contains("db_scan"));
         assert!(capabilities.contains("db_scan_after"));
         assert!(capabilities.contains("db_keys_after"));

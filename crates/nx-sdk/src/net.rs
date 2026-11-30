@@ -10,6 +10,44 @@ const ERR_INTERNAL: i32 = -3;
 const ERR_SYNC_DISABLED: i32 = -5;
 const MAX_NET_BUFFER: usize = 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum SendError {
+    InvalidMessage,
+    SyncDisabled,
+    NotConnected,
+    QueueFull,
+    Host(i32),
+}
+
+/// Enqueue for one directly connected identity. Success is not a delivery receipt.
+pub fn send_to(peer: &str, topic: &str, payload: &[u8]) -> core::result::Result<(), SendError> {
+    if peer.is_empty()
+        || peer.len() > 8192
+        || topic.is_empty()
+        || topic.len() > 128
+        || payload.len() > 16384
+    {
+        return Err(SendError::InvalidMessage);
+    }
+    match unsafe {
+        ffi::net_send_to(
+            peer.as_ptr() as u32,
+            peer.len() as u32,
+            topic.as_ptr() as u32,
+            topic.len() as u32,
+            payload.as_ptr() as u32,
+            payload.len() as u32,
+        )
+    } {
+        0 => Ok(()),
+        -3 => Err(SendError::InvalidMessage),
+        -5 => Err(SendError::SyncDisabled),
+        -6 => Err(SendError::NotConnected),
+        -7 => Err(SendError::QueueFull),
+        code => Err(SendError::Host(code)),
+    }
+}
+
 /// Connected peer information returned by `net_peers`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {

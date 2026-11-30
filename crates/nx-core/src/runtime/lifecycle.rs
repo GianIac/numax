@@ -9,6 +9,40 @@ use wasmtime::{Instance, Store, TypedFunc};
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
 
+mod network;
+mod timer;
+use timer::GuestTimer;
+
+enum GuestCall {
+    Network(&'static str, TypedFunc<u32, ()>, Vec<u8>),
+    Remote(TypedFunc<u32, ()>, u32),
+    Tick(TypedFunc<u64, ()>, u64),
+}
+
+impl GuestCall {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Remote(..) => "on_remote_op",
+            Self::Tick(..) => "on_tick",
+            Self::Network(name, ..) => name,
+        }
+    }
+
+    async fn invoke(self, store: &mut Store<HostState>) -> wasmtime::Result<()> {
+        match self {
+            Self::Network(_, function, bytes) => {
+                let len = bytes.len() as u32;
+                store.data_mut().callback_bytes = Some(bytes);
+                let result = function.call_async(&mut *store, len).await;
+                store.data_mut().callback_bytes = None;
+                result
+            }
+            Self::Remote(function, kind) => function.call_async(store, kind).await,
+            Self::Tick(function, elapsed) => function.call_async(store, elapsed).await,
+        }
+    }
+}
+
 struct RemoteCallback {
     function: TypedFunc<u32, ()>,
     key: String,
@@ -125,12 +159,14 @@ impl Runtime {
                 .get_typed_func::<(), ()>(&mut store, "shutdown")
                 .map_err(|error| anyhow::anyhow!("expected shutdown: () -> (): {error}"))?;
             let callback = RemoteCallback::resolve(&instance, &mut store).await?;
+            let timer = GuestTimer::resolve(&instance, &mut store).await?;
+            let network = network::Callbacks::resolve(&instance, &mut store).await?;
             init.call_async(&mut store, ())
                 .await
                 .map_err(|error| anyhow::anyhow!("init failed: {error}"))?;
-            Ok::<_, anyhow::Error>((store, shutdown, callback))
+            Ok::<_, anyhow::Error>((store, shutdown, callback, timer, network))
         };
-        let (mut store, shutdown, callback) = timeout(budget, startup)
+        let (mut store, shutdown, callback, timer, network) = timeout(budget, startup)
             .await
             .with_context(|| format!("module {module_id}: initialization timed out"))?
             .with_context(|| format!("module {module_id}: reactive startup failed"))?;
@@ -143,29 +179,38 @@ impl Runtime {
         let subscription =
             callback.map(|callback| (events.subscribe(callback.key), callback.function));
         let worker_events = events.clone();
+        let mut network_receiver = events.subscribe_network(network.filter.clone());
+        let mut timer = timer.map(GuestTimer::start);
         let guest_id = module_id.clone();
         let worker = tokio::spawn(async move {
-            let graceful = if let Some((mut receiver, function)) = subscription {
-                loop {
+            let mut subscription = subscription;
+            let graceful = loop {
+                let event = async {
                     tokio::select! {
-                        biased;
-                        stop = &mut stopped => break stop.is_ok(),
-                        kind = receiver.recv() => {
-                            let Some(kind) = kind else { break false };
-                            let result = timeout(CALLBACK_TIMEOUT, function.call_async(&mut store, kind)).await;
-                            let error = match result {
-                                Ok(Ok(())) => continue,
-                                Ok(Err(error)) => anyhow::anyhow!("module {guest_id}: on_remote_op failed: {error}"),
-                                Err(_) => anyhow::anyhow!("module {guest_id}: on_remote_op timed out"),
-                            };
-                            worker_events.close();
-                            tracing::error!(module_id = %guest_id, callback = "on_remote_op", %error, "reactive module stopped");
-                            return Err(error);
-                        }
+                        call = async {
+                            let (receiver, function) = subscription.as_mut()?;
+                            Some((function.clone(), receiver.recv().await?))
+                        }, if subscription.is_some() => call.map(|(function, kind)| GuestCall::Remote(function, kind)),
+                        call = GuestTimer::next(&mut timer), if timer.is_some() => Some(call),
+                        call = async { network.call(network_receiver.as_mut()?.recv().await?) }, if network_receiver.is_some() => call,
+                        else => std::future::pending().await,
                     }
-                }
-            } else {
-                stopped.await.is_ok()
+                };
+                let call = tokio::select! {
+                    biased;
+                    stop = &mut stopped => break stop.is_ok(),
+                    call = event => match call { Some(call) => call, None => break false },
+                };
+                let name = call.name();
+                let result = timeout(CALLBACK_TIMEOUT, call.invoke(&mut store)).await;
+                let error = match result {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => anyhow::anyhow!("module {guest_id}: {name} failed: {error}"),
+                    Err(_) => anyhow::anyhow!("module {guest_id}: {name} timed out"),
+                };
+                worker_events.close();
+                tracing::error!(module_id = %guest_id, callback = name, %error, "reactive module stopped");
+                return Err(error);
             };
             if graceful {
                 shutdown.call_async(&mut store, ()).await.map_err(|error| {
@@ -246,6 +291,75 @@ mod tests {
                 "{error:#}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_event_registrations_fail_before_init() {
+        let (_directory, mut runtime) = runtime();
+        for (exports, expected) in [
+            (
+                "(func (export \"on_tick\") (param i64))",
+                "nx_tick_period_ms",
+            ),
+            (
+                "(func (export \"on_tick\") (param i64)) (func (export \"nx_tick_period_ms\") (result i32) i32.const 0)",
+                "tick period",
+            ),
+            ("(func (export \"on_peer_connected\"))", "on_peer_connected"),
+            (
+                "(func (export \"on_message\") (param i32))",
+                "requires nx_message_topic",
+            ),
+            (
+                "(func (export \"on_message\") (param i32)) (func (export \"nx_message_topic\") (result i64) i64.const 281474976710657)",
+                "outside guest memory",
+            ),
+        ] {
+            let guest = format!(
+                "(module (memory (export \"memory\") 1) (func (export \"init\") unreachable) (func (export \"shutdown\")) {exports})"
+            );
+            let error = runtime
+                .start_reactive(guest.as_bytes(), STARTUP_TIMEOUT)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(runtime.reactive.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn message_bytes_available_only_in_callback_and_only_in_bounds() {
+        let (_directory, mut runtime) = runtime();
+        let guest = br#"(module
+            (import "nx" "event_read" (func $read (param i32 i32) (result i32)))
+            (import "nx" "db_set" (func $set (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1) (data (i32.const 0) "topic")
+            (func $outside (if (i32.ne (call $read (i32.const 8) (i32.const 2)) (i32.const -3)) (then unreachable)))
+            (func (export "init") call $outside) (func (export "shutdown") call $outside)
+            (func (export "nx_message_topic") (result i64) i64.const 5)
+            (func (export "on_message") (param $len i32)
+                (if (i32.ne (call $read (i32.const 8) (i32.const 1)) (i32.const -2)) (then unreachable))
+                (if (i32.ne (call $read (i32.const -1) (local.get $len)) (i32.const -3)) (then unreachable))
+                (if (i32.ne (call $read (i32.const 8) (local.get $len)) (i32.const 2)) (then unreachable))
+                (drop (call $set (i32.const 0) (i32.const 5) (i32.const 8) (local.get $len)))))"#;
+        runtime
+            .start_reactive(guest, STARTUP_TIMEOUT)
+            .await
+            .unwrap();
+        let module = runtime.reactive.take().unwrap();
+        assert!(!module.events.message("topic", vec![0, 255]));
+        timeout(STARTUP_TIMEOUT, async {
+            while runtime.store.get(b"topic").unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        module.stop(STARTUP_TIMEOUT).await.unwrap();
+        assert_eq!(
+            runtime.store.get(b"topic").unwrap().unwrap().as_slice(),
+            &[0, 255]
+        );
     }
 
     #[tokio::test]

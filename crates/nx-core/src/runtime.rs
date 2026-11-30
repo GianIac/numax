@@ -106,6 +106,7 @@ impl Default for RuntimeConfig {
 
 /// Host status associated with the Store.
 pub struct HostState {
+    pub(crate) callback_bytes: Option<Vec<u8>>,
     pub wasi: Option<p1::WasiP1Ctx>,
     pub store: Arc<NxStore>,
     pub sync_handle: Option<SyncHandle>,
@@ -519,6 +520,7 @@ impl RuntimeExecutor {
 
             HostState {
                 wasi: Some(wasi),
+                callback_bytes: None,
                 store: store_db,
                 sync_handle: self.sync_handle.clone(),
                 module_id,
@@ -527,6 +529,7 @@ impl RuntimeExecutor {
         } else {
             HostState {
                 wasi: None,
+                callback_bytes: None,
                 store: store_db,
                 sync_handle: self.sync_handle.clone(),
                 module_id,

@@ -7,8 +7,8 @@ description: Event Model documentation
 
 By default the runtime creates a WASM instance, calls `run()` (or
 `_start`) and releases the instance. The 0.1.7 development branch also
-implements the opt-in lifecycle and the `on_remote_op` subscription below.
-Timers, peer events and topic messaging are not implemented.
+implements the opt-in lifecycle, remote operation subscriptions, timers,
+transport peer notifications and direct guest messages.
 
 The first milestone is a module that reacts to a CRDT operation received
 from another node. The event reports a locally accepted operation; it is
@@ -17,8 +17,8 @@ not a durable record of work the guest must perform.
 ## Scope
 
 - module lifecycle, `on_remote_op`, a Rust SDK helper and a documented two-node example.
-- periodic ticks and peer events, once their semantics are agreed.
-- `on_message` -> Topic messaging needs a send API, routing and its own delivery contract. The first milestone does not require a new wire message.
+- periodic ticks and admitted data transport transitions.
+- explicit one-hop topic messages on protocol 10, independent of CRDT replication.
 
 ## Module lifecycle
 
@@ -73,8 +73,8 @@ A guest that reads the key sees the current local state, which may already inclu
 ## Delivery and failure
 
 Delivery is best-effort. While an instance is running, the host dispatches
-events in the order they enter that instance's queue. Numax does not
-guarantee the same event order across nodes or across restarts.
+remote operations in FIFO order. Peer notifications and messages share a separate
+64-entry FIFO. There is no ordering guarantee between queues, timer ticks or nodes.
 
 The first implementation supports one exact key per reactive instance and
 a FIFO of 64 pending operation kinds. If the queue is full, the host drops
@@ -88,23 +88,30 @@ that instance and reports the failure with the module ID and callback
 name. It does not roll back the committed CRDT operation, retry the
 callback or restart the module automatically.
 
-## Guest API and open decisions
+## Guest API
 
 Use `nx_sdk::on_remote_op!(KEY, handler)` with a constant UTF-8 string and
 a handler taking `(&str, nx_sdk::events::RemoteOpKind)`. The SDK supplies the
 registered key; the host never writes into guest memory for delivery. See the
 [guest export ABI](../../reference/host-api/#remote-operation-callback) for raw signatures.
-Modules with neither callback export remain lifecycle-only. Registration is
+Modules without optional callbacks remain lifecycle-only. Registration is
 effective after successful initialization, with no catch-up on subscription.
 
-| Decision | Proposed default |
+| Decision | Implemented contract |
 |---|---|
 | Start and stop | Implemented via the foreground CLI lifecycle above. No new management endpoint. |
 | Subscription | One exact key. Prefix or wildcard filters are not supported. |
 | Guest ABI | Paired optional exports, a copied UTF-8 filter and stable operation IDs. |
 | Runtime limits | Fixed queue capacity and execution budget as above; no per-module tuning. |
-| Timer events | Do not replay missed ticks. Define what `ms` represents before publishing `on_tick(ms)`. |
-| Peer events | Choose one source of truth: transport connections or SWIM membership. A closed connection is not the same as a node leaving the cluster. |
+| Timer events | `nx_sdk::on_tick!(period_ms, handler)` takes a period of 10 to 86,400,000 ms. First tick after one full period. The argument is monotonic milliseconds since readiness. Missed periods coalesce into one tick, without moving the original cadence. No network required. |
+| Peer events | `on_peer_connected!` and `on_peer_disconnected!` take a handler receiving `&str`. First admitted data link and last link lost per handshake identity. No connection snapshot on subscription. These are not SWIM join/leave notifications. |
+| Direct messages | `nx_sdk::net::send_to(peer_id, topic, bytes)` targets one currently connected identity. `on_message!(TOPIC, handler)` subscribes to one exact UTF-8 topic (1..128 bytes); the handler receives `(&str, &[u8])`. Payloads are opaque, up to 16 KiB. |
+
+A successful send admits one frame to the node's 64-slot outbox. It does not
+confirm transport or guest delivery. If the link is lost, the frame is not
+redirected to its replacement. Receiver congestion, no matching subscription,
+shutdown or a crash can lose a message. There is no forwarding, replay, ACK,
+automatic retry or durable storage. All callbacks share one store and execute serially.
 
 ## Closing criterion
 
