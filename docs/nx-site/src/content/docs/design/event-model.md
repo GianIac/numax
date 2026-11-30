@@ -1,10 +1,14 @@
+---
+title: Event Model 
+description: Event Model documentation
+---
+
 # Event Model RFC (draft)
 
-Numax modules currently run once: the runtime creates a WASM instance,
-calls `run()` (or `_start`) and releases the instance. This RFC proposes
-an opt-in reactive mode. The runtime keeps the instance alive and calls
-the guest when an event occurs, so the module can retain in-memory state
-between callbacks.
+By default the runtime creates a WASM instance, calls `run()` (or
+`_start`) and releases the instance. The 0.1.7 development branch also
+implements the opt-in lifecycle below. Application event delivery and
+the SDK helper described later in this RFC are not implemented yet.
 
 The first milestone is a module that reacts to a CRDT operation received
 from another node. The event reports a locally accepted operation; it is
@@ -18,8 +22,23 @@ not a durable record of work the guest must perform.
 
 ## Module lifecycle
 
-Reactive execution is explicit. Registering a module does not start it, and a node restart does not restart it automatically. 
-The existing `run()` and `_start` paths keep their one-shot behavior.
+Run `nx run --reactive module.wasm` to start the module in the foreground;
+press Ctrl-C to stop it. No sync configuration is required. Registration
+and node restart do not start a reactive guest. Without `--reactive`,
+`nx run` and the management runs endpoint keep their one-shot behavior.
+
+Export both `init: () -> ()` and `shutdown: () -> ()`. The runtime checks
+both signatures before invoking `init`; a missing or mistyped export fails
+startup without falling back to `run` or `_start`. The same Wasmtime store,
+memory and globals survive from `init` until `shutdown`. While idle the host
+task waits for a lifecycle command, without polling or calling the guest.
+
+Startup has a five-second cooperative deadline, including instantiation
+and `init`. A stop during incomplete initialization discards the instance
+without calling `shutdown`. Once ready, the guest gets at most half the
+node shutdown timeout for `shutdown`; the remainder is reserved for node
+cleanup. A trap or timeout is an error, but does not skip the final flush.
+Forced termination does not guarantee a guest callback or a flush.
 
 A node runs at most one reactive instance per module ID. The host calls
 `init()` once and dispatches events only after it succeeds. Events
@@ -77,7 +96,7 @@ the following:
 
 | Decision | Proposed default |
 |---|---|
-| Start and stop | Ship one documented operator path first. Do not require both CLI and REST support in this release. |
+| Start and stop | Implemented via the foreground CLI lifecycle above. No new management endpoint. |
 | Subscription | Opt in to remote operation events. Settle exact-key versus prefix filters and how the host receives them. |
 | Guest ABI | Reuse existing host/guest conventions where possible. Specify key encoding, operation-kind IDs and ownership of callback arguments. |
 | Runtime limits | Set and document queue capacity and execution deadlines. Do not expose per-module tuning until there is a concrete need. |

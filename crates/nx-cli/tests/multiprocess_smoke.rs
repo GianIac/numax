@@ -215,6 +215,57 @@ fn restart_and_print_counter(nx: &Path, wasm: &Path, data_dir: &Path, label: &st
 
 #[cfg(unix)]
 #[test]
+fn reactive_guest_without_sync_stops_on_sigint() {
+    let directory = temp_path("reactive-sigint");
+    std::fs::create_dir(&directory).unwrap();
+    let guest = directory.join("guest.wat");
+    std::fs::write(
+        &guest,
+        br#"(module
+        (import "nx" "host_log" (func $log (param i32 i32)))
+        (memory (export "memory") 1) (data (i32.const 0) "stopped")
+        (func (export "run") unreachable) (func (export "init"))
+        (func (export "shutdown") (call $log (i32.const 0) (i32.const 7))))"#,
+    )
+    .unwrap();
+    let log_path = directory.join("node.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut node = Command::new(nx_bin())
+        .args(["run", "--reactive"])
+        .arg(guest)
+        .arg("--datastore-path")
+        .arg(directory.join("db"))
+        .env("RUST_LOG", "nx_core=info")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut signalled = false;
+    loop {
+        let output = std::fs::read_to_string(&log_path).unwrap();
+        if let Some(status) = node.try_wait().unwrap() {
+            let output = std::fs::read_to_string(&log_path).unwrap();
+            assert!(signalled && status.success(), "{status}: {output}");
+            assert_eq!(output.matches("[guest] stopped").count(), 1, "{output}");
+            break;
+        }
+        if !signalled && output.contains("reactive module ready") {
+            send_signal(node.id(), "INT");
+            signalled = true;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = node.kill();
+            let _ = node.wait();
+            panic!("reactive lifecycle timed out: {output}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn serve_without_module_waits_for_sigterm_and_shuts_down_cleanly() {
     let data_dir = temp_path("serve-no-module");
     let log_path = temp_path("serve-no-module.log");

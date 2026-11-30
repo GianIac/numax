@@ -19,6 +19,8 @@ use crate::observability::{
 use crate::sync_config::SyncConfig;
 use crate::sync_manager::{SyncHandle, SyncManager};
 
+mod lifecycle;
+
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const NODE_ID_STORE_KEY: &[u8] = b"__nx/runtime/node_id";
 const WASM_EPOCH_INTERVAL: Duration = Duration::from_millis(10);
@@ -135,6 +137,7 @@ pub struct Runtime {
     sync_handle: Option<SyncHandle>,
     observability_server: Option<ObservabilityServer>,
     final_flush: Option<tokio::task::JoinHandle<Result<()>>>,
+    reactive: Option<lifecycle::ReactiveModule>,
 }
 
 impl Runtime {
@@ -239,6 +242,7 @@ impl Runtime {
             sync_handle,
             observability_server: None,
             final_flush: None,
+            reactive: None,
         })
     }
 
@@ -283,13 +287,18 @@ impl Runtime {
 
     /// Stop background tasks and flush the local store, bounded by `timeout`.
     pub async fn shutdown_with_timeout(&mut self, timeout: Duration) -> Result<()> {
-        tokio::time::timeout(timeout, self.shutdown_inner())
+        tokio::time::timeout(timeout, self.shutdown_inner(timeout / 2))
             .await
             .map_err(|_| anyhow!("shutdown timed out after {:?}", timeout))?
     }
 
-    async fn shutdown_inner(&mut self) -> Result<()> {
+    async fn shutdown_inner(&mut self, guest_budget: Duration) -> Result<()> {
         self.metrics.set_ready(false);
+
+        let guest_result = match self.reactive.take() {
+            Some(module) => module.stop(guest_budget).await,
+            None => Ok(()),
+        };
 
         if let Some(manager) = self.sync_manager.as_mut() {
             manager
@@ -319,7 +328,7 @@ impl Runtime {
         }
 
         tracing::info!("runtime shutdown complete");
-        Ok(())
+        guest_result
     }
 
     /// Return a clonable handle to the SyncManager (if present).
@@ -480,6 +489,15 @@ impl RuntimeExecutor {
     }
 
     pub(crate) async fn run_module(&self, wasm_bytes: &[u8], module_id: &str) -> Result<()> {
+        let (mut store, instance, module_key) = self.instantiate(wasm_bytes, module_id).await?;
+        self.run_one_shot(&mut store, instance, &module_key).await
+    }
+
+    async fn instantiate(
+        &self,
+        wasm_bytes: &[u8],
+        module_id: &str,
+    ) -> Result<(Store<HostState>, wasmtime::Instance, String)> {
         let module_hash = blake3::hash(wasm_bytes);
         let module_key = module_hash.to_hex().to_string();
 
@@ -570,14 +588,23 @@ impl RuntimeExecutor {
         self.metrics
             .record_wasm_instantiation(&module_key, instantiation_started.elapsed());
 
+        Ok((store, instance, module_key))
+    }
+
+    async fn run_one_shot(
+        &self,
+        store: &mut Store<HostState>,
+        instance: wasmtime::Instance,
+        module_key: &str,
+    ) -> Result<()> {
         // Entrypoint: run / _start
         let run = match instance
-            .get_typed_func::<(), ()>(&mut store, "run")
-            .or_else(|_| instance.get_typed_func::<(), ()>(&mut store, "_start"))
+            .get_typed_func::<(), ()>(&mut *store, "run")
+            .or_else(|_| instance.get_typed_func::<(), ()>(&mut *store, "_start"))
         {
             Ok(run) => run,
             Err(error) => {
-                self.metrics.record_wasm_invocation(&module_key, false);
+                self.metrics.record_wasm_invocation(module_key, false);
                 return Err(anyhow!(
                     "No entrypoint found (expected `run` or `_start`): {error}"
                 ));
@@ -585,19 +612,19 @@ impl RuntimeExecutor {
         };
 
         // Execution
-        let initial_memory_bytes = exported_linear_memory_bytes(&instance, &mut store);
+        let initial_memory_bytes = exported_linear_memory_bytes(&instance, store);
         let execution_started = Instant::now();
-        let result = run.call_async(&mut store, ()).await;
+        let result = run.call_async(&mut *store, ()).await;
         let execution_duration = execution_started.elapsed();
-        let final_memory_bytes = exported_linear_memory_bytes(&instance, &mut store);
+        let final_memory_bytes = exported_linear_memory_bytes(&instance, store);
         self.metrics.record_wasm_execution(
-            &module_key,
+            module_key,
             execution_duration,
             initial_memory_bytes,
             final_memory_bytes,
         );
         self.metrics
-            .record_wasm_invocation(&module_key, result.is_ok());
+            .record_wasm_invocation(module_key, result.is_ok());
 
         result.map_err(|error| anyhow!("Error while executing module: {error}"))
     }

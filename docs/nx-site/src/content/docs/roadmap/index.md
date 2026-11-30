@@ -229,13 +229,13 @@ remains tracked under `v0.1.11`.
 **Goal**: modules become **long-running and reactive**.
 
 **Design doc**:
-- [ ] `docs/design/event-model.md` as RFC
+- [x] `docs/design/event-model.md` as RFC
 
 **Module lifecycle**:
-- [ ] Long-running module with event loop
-- [ ] `init()` called at startup
-- [ ] `shutdown()` called on graceful shutdown
-- [ ] Backward-compatible `run()` one-shot mode (so existing examples don't break)
+- [x] Long-running module with event loop (`nx run --reactive`)
+- [x] `init()` called at startup
+- [x] `shutdown()` called on graceful shutdown
+- [x] Backward-compatible `run()` one-shot mode (so existing examples don't break)
 
 **Registerable callbacks**:
 - [ ] `on_remote_op(key, op_kind)` - CRDT op applied by a peer
