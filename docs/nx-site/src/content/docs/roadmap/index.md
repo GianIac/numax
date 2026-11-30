@@ -229,7 +229,7 @@ remains tracked under `v0.1.11`.
 **Goal**: modules become **long-running and reactive**.
 
 **Design doc**:
-- [ ] `docs/design/event-model.md` as RFC
+- [x] `docs/design/event-model.md` as RFC
 
 **Module lifecycle**:
 - [ ] Long-running module with event loop
