@@ -1082,6 +1082,7 @@ async fn run_recovery_scan(
 }
 
 pub struct SyncManager {
+    pub(crate) remote_events: crate::remote_events::RemoteEvents,
     local_writes: Arc<LocalWrites>,
     storage_executor: crate::peer_io::StorageExecutor,
     clock: Arc<dyn crate::peer_io::clock::Clock>,
@@ -1274,6 +1275,7 @@ impl SyncManager {
 
         Ok(Self {
             local_writes: Arc::new(LocalWrites::default()),
+            remote_events: Default::default(),
             storage_executor: crate::peer_io::StorageExecutor::Blocking,
             clock: Arc::new(crate::peer_io::clock::SystemClock),
             ids: Arc::new(crate::peer_io::random::UuidIds),
@@ -1545,6 +1547,7 @@ impl SyncManager {
         let (recovery_rotation_tx, recovery_rotation_rx) =
             watch::channel(super::types::RecoveryRotation::default());
         let event_context = NodeEventContext {
+            remote_events: self.remote_events.clone(),
             repair_budget: Arc::clone(&repair_budget),
             recovery_rotation: Some(recovery_rotation_tx),
             history_cursors: Arc::clone(&self.history_cursors),

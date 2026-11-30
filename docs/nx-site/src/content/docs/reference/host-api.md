@@ -27,6 +27,22 @@ the wire contract and future SDK bindings can stay consistent.
 
 ---
 
+## Remote Operation Callback
+
+These are optional **guest exports**, not imports from `nx`. In reactive mode
+export both or neither. One-shot execution ignores them.
+
+| Export | WASM signature | Contract |
+|---|---|---|
+| `nx_remote_op_key` | `() -> i64` | Called before `init`. Return the unsigned byte offset in the high 32 bits and the byte length in the low 32 bits. The host validates and copies the exact UTF-8 key from exported `memory` (0 to 8192 bytes, no `__nx/` prefix). No allocator or transfer of ownership. |
+| `on_remote_op` | `(i32) -> ()` | Called after `init` for the registered key. The only argument is the operation-kind ID; the guest already knows its constant key. |
+
+IDs are independent of wire discriminants: `1` GCounter increment, `2` PNCounter
+increment, `3` PNCounter decrement, `4` LWW register set, `5` LWW map set,
+`6` LWW map remove, `7` ORSet add, `8` ORSet remove, `9` RGA insert, `10` RGA delete.
+Malformed exports, descriptors, reserved keys or invalid UTF-8 fail reactive
+startup. Notifications contain no values or history and are not durable.
+
 ## ABI Conventions
 
 ### Namespace

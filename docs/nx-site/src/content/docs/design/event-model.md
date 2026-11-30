@@ -7,8 +7,8 @@ description: Event Model documentation
 
 By default the runtime creates a WASM instance, calls `run()` (or
 `_start`) and releases the instance. The 0.1.7 development branch also
-implements the opt-in lifecycle below. Application event delivery and
-the SDK helper described later in this RFC are not implemented yet.
+implements the opt-in lifecycle and the `on_remote_op` subscription below.
+Timers, peer events and topic messaging are not implemented.
 
 The first milestone is a module that reacts to a CRDT operation received
 from another node. The event reports a locally accepted operation; it is
@@ -60,7 +60,7 @@ operation. The host enqueues the notification only after the local
 storage commit succeeds and the updated CRDT state is visible to
 readers. Guest code does not run inside the replication apply path.
 
-The proposed contract is **operation accepted**, not **value changed**.
+The contract is **operation accepted**, not **value changed**.
 For example, a remote LWW write that loses to a newer value can still
 produce an event if the node accepts it as a new operation. Local writes,
 duplicates rejected by replication and baseline installation do not
@@ -76,30 +76,33 @@ Delivery is best-effort. While an instance is running, the host dispatches
 events in the order they enter that instance's queue. Numax does not
 guarantee the same event order across nodes or across restarts.
 
-Each instance has a bounded queue. If the queue is full, the host drops
-the incoming event and records the drop in a metric. A slow guest must
+The first implementation supports one exact key per reactive instance and
+a FIFO of 64 pending operation kinds. If the queue is full, the host drops
+the incoming event and increments `numax_remote_event_drops_total`. A slow guest must
 not block replication or delay callbacks in other instances. A crash
 between the storage commit and callback execution may lose the
 notification without losing the CRDT update.
 
-If a callback traps or exceeds its execution deadline, the host stops
+If a callback traps or exceeds its one-second cooperative execution deadline, the host stops
 that instance and reports the failure with the module ID and callback
 name. It does not roll back the committed CRDT operation, retry the
 callback or restart the module automatically.
 
 ## Guest API and open decisions
 
-The callback names and arguments in this RFC describe behavior, not WASM
-signatures. The SDK macro `nx_sdk::on_remote_op!` should wrap the guest
-contract rather than define it. Before publishing that contract, settle
-the following:
+Use `nx_sdk::on_remote_op!(KEY, handler)` with a constant UTF-8 string and
+a handler taking `(&str, nx_sdk::events::RemoteOpKind)`. The SDK supplies the
+registered key; the host never writes into guest memory for delivery. See the
+[guest export ABI](../../reference/host-api/#remote-operation-callback) for raw signatures.
+Modules with neither callback export remain lifecycle-only. Registration is
+effective after successful initialization, with no catch-up on subscription.
 
 | Decision | Proposed default |
 |---|---|
 | Start and stop | Implemented via the foreground CLI lifecycle above. No new management endpoint. |
-| Subscription | Opt in to remote operation events. Settle exact-key versus prefix filters and how the host receives them. |
-| Guest ABI | Reuse existing host/guest conventions where possible. Specify key encoding, operation-kind IDs and ownership of callback arguments. |
-| Runtime limits | Set and document queue capacity and execution deadlines. Do not expose per-module tuning until there is a concrete need. |
+| Subscription | One exact key. Prefix or wildcard filters are not supported. |
+| Guest ABI | Paired optional exports, a copied UTF-8 filter and stable operation IDs. |
+| Runtime limits | Fixed queue capacity and execution budget as above; no per-module tuning. |
 | Timer events | Do not replay missed ticks. Define what `ms` represents before publishing `on_tick(ms)`. |
 | Peer events | Choose one source of truth: transport connections or SWIM membership. A closed connection is not the same as a node leaving the cluster. |
 

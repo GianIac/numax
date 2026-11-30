@@ -471,17 +471,74 @@ fn serve_starts_authenticated_management_listener_and_stops_it_on_sigterm() {
 }
 
 #[cfg(unix)]
+struct NodeGuard(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for NodeGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires compiled examples/reactive_dashboard WASM"]
+fn reactive_dashboard_reads_remote_counter_on_second_node() {
+    let guest = workspace_root().join(
+        "examples/reactive_dashboard/target/wasm32-unknown-unknown/release/reactive_dashboard.wasm",
+    );
+    assert!(guest.is_file(), "build the reactive_dashboard WASM first");
+    let root = temp_path("reactive-counter");
+    std::fs::create_dir(&root).unwrap();
+    let listen = free_addr();
+    let spawn = |name: &str, args: &[&str]| {
+        let log = std::fs::File::create(root.join(name)).unwrap();
+        NodeGuard(
+            Command::new(nx_bin())
+                .arg("run")
+                .arg(&guest)
+                .args(args)
+                .arg("--datastore-path")
+                .arg(root.join(format!("{name}-db")))
+                .env("RUST_LOG", "nx_core=info")
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut subscriber = spawn("subscriber", &["--reactive", "--listen", &listen]);
+    let wait = |node: &mut NodeGuard, name, marker: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let log = std::fs::read_to_string(root.join(name)).unwrap();
+            assert!(node.0.try_wait().unwrap().is_none(), "{log}");
+            if log.contains(marker) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing {marker}: {log}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    wait(&mut subscriber, "subscriber", "reactive module ready");
+    let writer = spawn("writer", &["--listen", &free_addr(), "--peer", &listen]);
+    wait(
+        &mut subscriber,
+        "subscriber",
+        "[guest] dashboard:visits = 1",
+    );
+    drop(writer);
+    drop(subscriber);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
 #[test]
 fn management_cancels_looping_guests_on_timeout_and_shutdown() {
-    // Keep the test bounded even if a guest monopolizes the daemon's only worker.
-    struct NodeGuard(std::process::Child);
-    impl Drop for NodeGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let data_dir = temp_path("management-loop-data");
     let config_path = temp_path("management-loop.toml");
     let token_path = temp_path("management-loop-token");

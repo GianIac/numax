@@ -697,6 +697,7 @@ async fn apply(manager: &SyncManager, operations: &[SequencedOp]) -> anyhow::Res
     apply_sequenced_ops(
         operations,
         &RemoteOpApplyContext {
+            remote_events: manager.remote_events.clone(),
             storage_executor: crate::peer_io::StorageExecutor::Blocking,
             counters: &manager.counters,
             pncounters: &manager.pncounters,
@@ -724,6 +725,69 @@ fn entry(origin: &str, seq: u64, increment: u64) -> SequencedOp {
             sequence: seq,
         },
     }
+}
+
+#[tokio::test]
+async fn remote_events_require_a_successful_new_matching_operation() {
+    let store = temp_store();
+    let target = SyncManager::try_new(
+        NodeId::new("target"),
+        SyncConfig::new(),
+        store.clone(),
+        metrics(),
+    )
+    .unwrap();
+    let mut receiver = target.remote_events.subscribe("watched".into());
+    local_lww_register_set(&target.handle(), "watched", &[12], 2).await;
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    let mut winner = entry("origin", 1, 0);
+    winner.op = Op::lww_register_set(NodeId::new("origin"), "watched", vec![42], 100);
+    store.inject_disk_full_on_writes(true);
+    assert!(apply(&target, std::slice::from_ref(&winner)).await.is_err());
+    store.inject_disk_full_on_writes(false);
+    assert!(receiver.try_recv().is_err());
+    apply(&target, std::slice::from_ref(&winner)).await.unwrap();
+    assert_eq!(receiver.try_recv().unwrap(), 4);
+    apply(&target, &[winner]).await.unwrap();
+    apply(&target, &[entry("origin", 2, 1)]).await.unwrap();
+    assert!(receiver.try_recv().is_err());
+    let mut losing = entry("origin", 3, 0);
+    losing.op = Op::lww_register_set(NodeId::new("origin"), "watched", vec![0], 1);
+    apply(&target, &[losing]).await.unwrap();
+    assert_eq!(
+        target.get_lww_register_value("watched").await,
+        Some(vec![42])
+    );
+    assert_eq!(receiver.try_recv().unwrap(), 4);
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn saturated_remote_events_do_not_block_replication() {
+    let store = temp_store();
+    let metrics = metrics();
+    let target = SyncManager::try_new(
+        NodeId::new("target"),
+        SyncConfig::new(),
+        store.clone(),
+        metrics.clone(),
+    )
+    .unwrap();
+    let _receiver = target.remote_events.subscribe("visits".into());
+    let ops: Vec<_> = (1..=65).map(|seq| entry("origin", seq, 1)).collect();
+    tokio::time::timeout(Duration::from_secs(5), apply(&target, &ops))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(target.get_counter_value("visits").await, 65);
+    assert!(
+        metrics
+            .render_for_test(&store)
+            .contains("numax_remote_event_drops_total 1\n")
+    );
 }
 
 #[tokio::test]

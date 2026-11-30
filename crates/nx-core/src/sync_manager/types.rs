@@ -214,6 +214,7 @@ impl super::delivery::Item for ForwardedOp {
 }
 
 pub(super) struct RemoteOpApplyContext<'a> {
+    pub(super) remote_events: crate::remote_events::RemoteEvents,
     pub(super) storage_executor: crate::peer_io::StorageExecutor,
     pub(super) counters: &'a Arc<RwLock<HashMap<String, GCounter>>>,
     pub(super) pncounters: &'a Arc<RwLock<HashMap<String, PNCounter>>>,
@@ -285,6 +286,7 @@ pub(super) type HistoryRequests = HashMap<String, HashMap<String, PendingHistory
 
 #[derive(Clone)]
 pub(super) struct NodeEventContext {
+    pub(super) remote_events: crate::remote_events::RemoteEvents,
     pub(super) repair_budget: Arc<std::sync::Mutex<super::delivery::RepairBudget>>,
     pub(super) recovery_rotation: Option<watch::Sender<RecoveryRotation>>,
     pub(super) history_cursors: Arc<RwLock<HashMap<String, HistoryCursor>>>,

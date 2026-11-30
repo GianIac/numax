@@ -2220,6 +2220,7 @@ pub(super) async fn handle_node_event(event: NodeEvent, context: &NodeEventConte
 
 fn history_apply_context(context: &NodeEventContext) -> RemoteOpApplyContext<'_> {
     RemoteOpApplyContext {
+        remote_events: context.remote_events.clone(),
         storage_executor: context.node.storage_executor(),
         counters: &context.counters,
         pncounters: &context.pncounters,
@@ -4062,6 +4063,7 @@ mod tests {
         peer_health: Arc<RwLock<HashMap<String, PeerHealth>>>,
     ) -> NodeEventContext {
         NodeEventContext {
+            remote_events: Default::default(),
             repair_budget: Arc::new(std::sync::Mutex::new(
                 super::super::delivery::RepairBudget::new(StdInstant::now()),
             )),
@@ -5586,6 +5588,7 @@ mod tests {
     async fn successful_baseline_cancels_pending_recovery_rotation() {
         let (rotation_tx, rotation_rx) = watch::channel(RecoveryRotation::default());
         let mut context = baseline_test_context();
+        let mut notifications = context.remote_events.subscribe("visits".into());
         context.recovery_rotation = Some(rotation_tx);
         let origin = NodeId::new("origin");
         super::super::storage::record_summary(
@@ -5617,6 +5620,10 @@ mod tests {
         let rotation = rotation_rx.borrow();
         assert_eq!(rotation.generation, 2);
         assert_eq!(rotation.source_addr, None);
+        assert!(matches!(
+            notifications.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]

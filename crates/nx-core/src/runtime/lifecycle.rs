@@ -1,14 +1,69 @@
+use super::HostState;
 use super::{Runtime, ShutdownSignal, wait_for_shutdown_signal};
+use crate::remote_events::RemoteEvents;
 use anyhow::{Context, Result, ensure};
 use std::{future::Future, time::Duration};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
+use wasmtime::{Instance, Store, TypedFunc};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
+
+struct RemoteCallback {
+    function: TypedFunc<u32, ()>,
+    key: String,
+}
+
+impl RemoteCallback {
+    async fn resolve(instance: &Instance, store: &mut Store<HostState>) -> Result<Option<Self>> {
+        if instance.get_export(&mut *store, "on_remote_op").is_none()
+            && instance
+                .get_export(&mut *store, "nx_remote_op_key")
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let function = instance
+            .get_typed_func::<u32, ()>(&mut *store, "on_remote_op")
+            .map_err(|error| anyhow::anyhow!("expected on_remote_op: (i32) -> (): {error}"))?;
+        let descriptor = instance
+            .get_typed_func::<(), u64>(&mut *store, "nx_remote_op_key")
+            .map_err(|error| anyhow::anyhow!("expected nx_remote_op_key: () -> i64: {error}"))?
+            .call_async(&mut *store, ())
+            .await
+            .map_err(|error| anyhow::anyhow!("nx_remote_op_key failed: {error}"))?;
+        let pointer = (descriptor >> 32) as usize;
+        let length = descriptor as u32 as usize;
+        ensure!(length <= 8192, "remote operation filter exceeds 8192 bytes");
+        let memory = instance
+            .get_memory(&mut *store, "memory")
+            .context("missing guest memory")?;
+        let bytes = memory
+            .data(store)
+            .get(
+                pointer
+                    ..pointer
+                        .checked_add(length)
+                        .context("invalid filter length")?,
+            )
+            .context("remote operation filter outside guest memory")?;
+        let key = std::str::from_utf8(bytes).context("remote operation filter must be UTF-8")?;
+        ensure!(
+            !key.starts_with(crate::host_api::crdt::RESERVED_PREFIX),
+            "reserved remote operation filter"
+        );
+        Ok(Some(Self {
+            function,
+            key: key.to_owned(),
+        }))
+    }
+}
 
 pub(super) struct ReactiveModule {
     stop: Option<oneshot::Sender<()>>,
     worker: JoinHandle<Result<()>>,
     module_id: String,
+    events: RemoteEvents,
 }
 
 impl ReactiveModule {
@@ -16,6 +71,7 @@ impl ReactiveModule {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        self.events.close();
         match timeout(budget, &mut self.worker).await {
             Ok(result) => result.context("reactive task failed")?,
             Err(_) => {
@@ -29,6 +85,7 @@ impl ReactiveModule {
 
 impl Drop for ReactiveModule {
     fn drop(&mut self) {
+        self.events.close();
         self.worker.abort();
     }
 }
@@ -67,19 +124,50 @@ impl Runtime {
             let shutdown = instance
                 .get_typed_func::<(), ()>(&mut store, "shutdown")
                 .map_err(|error| anyhow::anyhow!("expected shutdown: () -> (): {error}"))?;
+            let callback = RemoteCallback::resolve(&instance, &mut store).await?;
             init.call_async(&mut store, ())
                 .await
                 .map_err(|error| anyhow::anyhow!("init failed: {error}"))?;
-            Ok::<_, anyhow::Error>((store, shutdown))
+            Ok::<_, anyhow::Error>((store, shutdown, callback))
         };
-        let (mut store, shutdown) = timeout(budget, startup)
+        let (mut store, shutdown, callback) = timeout(budget, startup)
             .await
             .with_context(|| format!("module {module_id}: initialization timed out"))?
             .with_context(|| format!("module {module_id}: reactive startup failed"))?;
-        let (stop, stopped) = oneshot::channel();
+        let (stop, mut stopped) = oneshot::channel();
+        let events = self
+            .sync_manager
+            .as_ref()
+            .map(|manager| manager.remote_events.clone())
+            .unwrap_or_default();
+        let subscription =
+            callback.map(|callback| (events.subscribe(callback.key), callback.function));
+        let worker_events = events.clone();
         let guest_id = module_id.clone();
         let worker = tokio::spawn(async move {
-            if stopped.await.is_ok() {
+            let graceful = if let Some((mut receiver, function)) = subscription {
+                loop {
+                    tokio::select! {
+                        biased;
+                        stop = &mut stopped => break stop.is_ok(),
+                        kind = receiver.recv() => {
+                            let Some(kind) = kind else { break false };
+                            let result = timeout(CALLBACK_TIMEOUT, function.call_async(&mut store, kind)).await;
+                            let error = match result {
+                                Ok(Ok(())) => continue,
+                                Ok(Err(error)) => anyhow::anyhow!("module {guest_id}: on_remote_op failed: {error}"),
+                                Err(_) => anyhow::anyhow!("module {guest_id}: on_remote_op timed out"),
+                            };
+                            worker_events.close();
+                            tracing::error!(module_id = %guest_id, callback = "on_remote_op", %error, "reactive module stopped");
+                            return Err(error);
+                        }
+                    }
+                }
+            } else {
+                stopped.await.is_ok()
+            };
+            if graceful {
                 shutdown.call_async(&mut store, ()).await.map_err(|error| {
                     anyhow::anyhow!("module {guest_id}: shutdown failed: {error}")
                 })?;
@@ -91,6 +179,7 @@ impl Runtime {
             stop: Some(stop),
             worker,
             module_id,
+            events,
         });
         Ok(())
     }
@@ -121,6 +210,66 @@ mod tests {
         })
         .unwrap();
         (directory, runtime)
+    }
+
+    #[tokio::test]
+    async fn failed_remote_callback_unsubscribes_without_stopping_the_runtime() {
+        for (body, cause) in [("unreachable", "failed"), ("(loop br 0)", "timed out")] {
+            let (_directory, mut runtime) = runtime();
+            let guest = format!(
+                r#"(module
+                (memory (export "memory") 1) (data (i32.const 0) "k")
+                (func (export "nx_remote_op_key") (result i64) i64.const 1)
+                (func (export "init")) (func (export "shutdown") unreachable)
+                (func (export "on_remote_op") (param i32) {body}))"#
+            );
+            runtime
+                .start_reactive(guest.as_bytes(), STARTUP_TIMEOUT)
+                .await
+                .unwrap();
+            let events = runtime.reactive.as_ref().unwrap().events.clone();
+            assert!(!events.current().unwrap().enqueue(1));
+            timeout(STARTUP_TIMEOUT, async {
+                while events.current().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            runtime
+                .run_module(br#"(module (func (export "run")))"#)
+                .await
+                .unwrap();
+            let error = runtime.shutdown().await.unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("on_remote_op {cause}")),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_remote_subscription_is_rejected_before_init() {
+        for (descriptor, reason) in [
+            (8193_u64, "exceeds"),
+            (65536_u64 << 32 | 1, "outside"),
+            (5, "reserved"),
+        ] {
+            let (_directory, mut runtime) = runtime();
+            let guest = format!(
+                r#"(module
+                (memory (export "memory") 1) (data (i32.const 0) "__nx/")
+                (func (export "nx_remote_op_key") (result i64) i64.const {descriptor})
+                (func (export "on_remote_op") (param i32))
+                (func (export "init") unreachable) (func (export "shutdown")))"#
+            );
+            let error = runtime
+                .start_reactive(guest.as_bytes(), STARTUP_TIMEOUT)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(reason));
+            assert!(runtime.reactive.is_none());
+        }
     }
 
     #[tokio::test]

@@ -191,6 +191,8 @@ jobs:
           rustflags: ""
       - name: Build distributed_counter
         run: cargo build --release --target wasm32-unknown-unknown --manifest-path examples/distributed_counter/Cargo.toml
+      - name: Build reactive_dashboard for the two-node callback test
+        run: cargo build --release --target wasm32-unknown-unknown --manifest-path examples/reactive_dashboard/Cargo.toml
       - name: Build previous release binary
         run: |
           expected_commit=471a2281d0ffc8b7a3c20550320854812b8af726
