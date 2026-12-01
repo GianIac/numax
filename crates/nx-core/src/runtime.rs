@@ -490,17 +490,17 @@ impl RuntimeExecutor {
     }
 
     pub(crate) async fn run_module(&self, wasm_bytes: &[u8], module_id: &str) -> Result<()> {
-        let (mut store, instance, module_key) = self.instantiate(wasm_bytes, module_id).await?;
+        let compiled = self.compile(wasm_bytes)?;
+        let (mut store, instance, module_key) = self.instantiate(compiled, module_id).await?;
         self.run_one_shot(&mut store, instance, &module_key).await
     }
 
     async fn instantiate(
         &self,
-        wasm_bytes: &[u8],
+        compiled: (Module, String),
         module_id: &str,
     ) -> Result<(Store<HostState>, wasmtime::Instance, String)> {
-        let module_hash = blake3::hash(wasm_bytes);
-        let module_key = module_hash.to_hex().to_string();
+        let (module, module_key) = compiled;
 
         // handle shared to the DB
         let store_db = Arc::clone(&self.store);
@@ -553,28 +553,6 @@ impl RuntimeExecutor {
 
         // Register the limiter so wasmtime enforces memory_size on every
         store.limiter(|state| &mut state.limits);
-
-        // Form completion / validation. Compiled modules are cached in-memory
-        // so embedded runtimes can call run_module repeatedly without paying
-        // Wasmtime compilation cost for identical bytes.
-        let compilation_started = Instant::now();
-        let (module, cache_hit) =
-            match self.compile_or_get_cached_module(wasm_bytes, *module_hash.as_bytes()) {
-                Ok(result) => result,
-                Err(error) => {
-                    self.metrics.record_wasm_cache_lookup(&module_key, false);
-                    self.metrics
-                        .record_wasm_compilation(&module_key, compilation_started.elapsed());
-                    self.metrics.record_wasm_invocation(&module_key, false);
-                    return Err(error);
-                }
-            };
-        self.metrics
-            .record_wasm_cache_lookup(&module_key, cache_hit);
-        if !cache_hit {
-            self.metrics
-                .record_wasm_compilation(&module_key, compilation_started.elapsed());
-        }
 
         // Instantiation
         tracing::debug!(module_id = %module_key, "instantiating guest module");
@@ -630,6 +608,23 @@ impl RuntimeExecutor {
             .record_wasm_invocation(module_key, result.is_ok());
 
         result.map_err(|error| anyhow!("Error while executing module: {error}"))
+    }
+
+    fn compile(&self, wasm_bytes: &[u8]) -> Result<(Module, String)> {
+        let hash = blake3::hash(wasm_bytes);
+        let key = hash.to_hex().to_string();
+        let started = Instant::now();
+        let result = self.compile_or_get_cached_module(wasm_bytes, *hash.as_bytes());
+        let hit = matches!(result, Ok((_, true)));
+        self.metrics.record_wasm_cache_lookup(&key, hit);
+        if !hit {
+            self.metrics
+                .record_wasm_compilation(&key, started.elapsed());
+        }
+        if result.is_err() {
+            self.metrics.record_wasm_invocation(&key, false);
+        }
+        result.map(|(module, _)| (module, key))
     }
 
     fn compile_or_get_cached_module(

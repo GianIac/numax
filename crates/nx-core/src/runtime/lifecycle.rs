@@ -7,6 +7,7 @@ use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use wasmtime::{Instance, Store, TypedFunc};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+static COMPILER_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
 
 mod network;
@@ -151,7 +152,24 @@ impl Runtime {
         ensure!(self.reactive.is_none(), "reactive module already active");
         let module_id = self.config.module_id.clone();
         let startup = async {
-            let (mut store, instance, _) = self.executor.instantiate(bytes, &module_id).await?;
+            let slot = COMPILER_SLOT
+                .acquire()
+                .await
+                .context("reactive compiler closed")?;
+            let bytes = bytes.to_owned();
+            let executor = self.executor.clone();
+            let (finished, compiled) = oneshot::channel();
+            std::thread::Builder::new()
+                .name("nx-reactive-compile".into())
+                .spawn(move || {
+                    let _slot = slot;
+                    if !finished.is_closed() {
+                        let _ = finished.send(executor.compile(&bytes));
+                    }
+                })
+                .context("start reactive compiler")?;
+            let compiled = compiled.await.context("reactive compiler stopped")??;
+            let (mut store, instance, _) = self.executor.instantiate(compiled, &module_id).await?;
             let init = instance
                 .get_typed_func::<(), ()>(&mut store, "init")
                 .map_err(|error| anyhow::anyhow!("expected init: () -> (): {error}"))?;
@@ -199,7 +217,7 @@ impl Runtime {
                 let call = tokio::select! {
                     biased;
                     stop = &mut stopped => break stop.is_ok(),
-                    call = event => match call { Some(call) => call, None => break false },
+                    call = event => match call { Some(call) => call, None => break stopped.await.is_ok() },
                 };
                 let name = call.name();
                 let result = timeout(CALLBACK_TIMEOUT, call.invoke(&mut store)).await;
@@ -414,6 +432,100 @@ mod tests {
         });
         runtime.shutdown().await.unwrap();
         assert_eq!(observer.join().unwrap(), Some(vec![1]));
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_event_receiver_still_waits_for_graceful_stop() {
+        let (_directory, mut runtime) = runtime();
+        let guest = br#"(module
+            (import "nx" "db_set" (func $set (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1) (data (i32.const 0) "done")
+            (func (export "on_peer_connected") (param i32))
+            (func (export "init")) (func (export "shutdown")
+              (drop (call $set (i32.const 0) (i32.const 4) (i32.const 0) (i32.const 4)))))"#;
+        runtime
+            .start_reactive(guest, STARTUP_TIMEOUT)
+            .await
+            .unwrap();
+        let module = runtime.reactive.as_mut().unwrap();
+        module.events.close();
+        assert!(
+            timeout(Duration::from_millis(20), &mut module.worker)
+                .await
+                .is_err()
+        );
+        assert!(runtime.store.get(b"done").unwrap().is_none());
+        runtime.shutdown().await.unwrap();
+        assert_eq!(runtime.store.get(b"done").unwrap(), Some(b"done".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn blocked_guest_writer_does_not_consume_final_flush_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::new(RuntimeConfig {
+            datastore_path: directory.path().into(),
+            sync: Some(crate::sync_config::SyncConfig::new().with_listen_addr("127.0.0.1:0")),
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        runtime.start_sync().await.unwrap();
+        let id = nx_sync::NodeId::new("writer-test-peer");
+        let peer = nx_net::Node::new(nx_net::NodeConfig::new(id.clone(), "127.0.0.1:0"));
+        let address = peer.start_listener().await.unwrap();
+        let (node, sender) = runtime.sync_handle().unwrap().guest_transport_for_test();
+        node.connect_to_peer(&address.to_string()).await.unwrap();
+        let frame = node
+            .prepare_guest_message(&id, "topic".into(), vec![1])
+            .await
+            .unwrap();
+        let writer = frame.hold_writer_for_test().await;
+        let generation = frame.generation();
+        sender.try_send(frame).ok().unwrap();
+        timeout(STARTUP_TIMEOUT, async {
+            while sender.capacity() < sender.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!generation.is_closed());
+        let before = runtime.store.completed_flushes();
+        runtime
+            .shutdown_with_timeout(Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(generation.is_closed());
+        assert!(runtime.store.completed_flushes() > before);
+        drop(writer);
+        peer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stalled_compiler_does_not_block_reactive_startup_deadline() {
+        let (_directory, mut runtime) = runtime();
+        let executor = runtime.executor.clone();
+        let (locked, ready) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _cache = executor.module_cache.lock().unwrap();
+            locked.send(()).unwrap();
+            wait.recv_timeout(STARTUP_TIMEOUT)
+                .expect("startup deadline did not interrupt cache wait");
+        });
+        ready.await.unwrap();
+        let error = runtime
+            .start_reactive(STATEFUL, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("initialization timed out"));
+        assert!(runtime.reactive.is_none());
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        runtime
+            .start_reactive(STATEFUL, STARTUP_TIMEOUT)
+            .await
+            .unwrap();
         runtime.shutdown().await.unwrap();
     }
 

@@ -33,8 +33,11 @@ startup without falling back to `run` or `_start`. The same Wasmtime store,
 memory and globals survive from `init` until `shutdown`. While idle the host
 task waits for a lifecycle command, without polling or calling the guest.
 
-Startup has a five-second cooperative deadline, including instantiation
-and `init`. A stop during incomplete initialization discards the instance
+Startup has a five-second deadline including compiler admission, compilation,
+instantiation and `init`. Reactive compilation runs off the async executor,
+with one compiler slot per process. Native compilation already in progress
+can finish after cancellation; it retains the slot until it exits and cannot
+start an instance. A stop during incomplete initialization discards the instance
 without calling `shutdown`. Once ready, the guest gets at most half the
 node shutdown timeout for `shutdown`; the remainder is reserved for node
 cleanup. A trap or timeout is an error, but does not skip the final flush.
@@ -74,7 +77,10 @@ A guest that reads the key sees the current local state, which may already inclu
 
 Delivery is best-effort. While an instance is running, the host dispatches
 remote operations in FIFO order. Peer notifications and messages share a separate
-64-entry FIFO. There is no ordering guarantee between queues, timer ticks or nodes.
+64-entry FIFO. The data reader admits a message directly to the subscription
+active at ingress, without using the replication queue. A full guest FIFO drops
+the incoming notification and increments `numax_remote_event_drops_total`.
+There is no ordering guarantee between queues, timer ticks or nodes.
 
 The first implementation supports one exact key per reactive instance and
 a FIFO of 64 pending operation kinds. If the queue is full, the host drops

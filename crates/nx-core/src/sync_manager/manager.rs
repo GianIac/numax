@@ -210,6 +210,13 @@ impl PartialEq<AcceptedLocalOp> for Op {
 }
 
 impl SyncHandle {
+    #[cfg(test)]
+    pub(crate) fn guest_transport_for_test(
+        &self,
+    ) -> (Arc<Node>, mpsc::Sender<nx_net::PreparedFrame>) {
+        let (node, sender) = self.guest_outbox.borrow().clone().unwrap();
+        (node.upgrade().unwrap(), sender)
+    }
     pub(crate) async fn enqueue_message(
         &self,
         id: NodeId,
@@ -1439,6 +1446,13 @@ impl SyncManager {
         }
 
         let mut node = Node::try_new_with_bootstrap_server(node_config, bootstrap_server)?;
+        let events = self.remote_events.clone();
+        let metrics = self.metrics.clone();
+        node.set_guest_message_sink(move |topic, payload| {
+            if events.message(topic, payload) {
+                metrics.record_remote_event_drops(1);
+            }
+        });
         if priority_event_capacity > 0 {
             node.enable_priority_event_channel(priority_event_capacity)?;
         }
@@ -1572,7 +1586,12 @@ impl SyncManager {
         self.guest_writer = Some(tokio::spawn(async move {
             loop {
                 let frame = tokio::select! { biased; _ = writer_stop.changed() => break, frame = receiver.recv() => match frame { Some(frame) => frame, None => break } };
-                if let Err(error) = writer_node.send_prepared_frame(frame).await {
+                let result = tokio::select! {
+                    biased;
+                    _ = writer_stop.changed() => break,
+                    result = writer_node.send_prepared_frame(frame) => result,
+                };
+                if let Err(error) = result {
                     tracing::debug!(%error, "direct guest message not delivered");
                 }
             }
@@ -1649,7 +1668,6 @@ impl SyncManager {
                         };
                         #[cfg(test)]
                         let event_kind = match &event {
-                            nx_net::NodeEvent::GuestMessage { .. } => "guest_message",
                             nx_net::NodeEvent::HistoryReceived { message, .. } => match message {
                                 nx_sync::HistoryMessage::Push { .. } => "push",
                                 nx_sync::HistoryMessage::Summary { .. } => "summary",

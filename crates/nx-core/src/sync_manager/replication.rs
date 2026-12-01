@@ -2173,12 +2173,6 @@ pub(super) async fn handle_node_event(event: NodeEvent, context: &NodeEventConte
             .record_remote_event_drops(context.remote_events.peer(id, connected).into())
     };
     match event {
-        NodeEvent::GuestMessage { topic, payload } => {
-            let dropped = context.remote_events.message(&topic, payload);
-            context
-                .metrics
-                .record_remote_event_drops(usize::from(dropped));
-        }
         NodeEvent::HistoryReceived {
             from,
             addr,

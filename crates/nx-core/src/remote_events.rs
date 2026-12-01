@@ -134,6 +134,65 @@ impl Subscription {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn guest_ingress_never_waits_for_replica_or_replays_before_subscription() {
+        use nx_net::{Node, NodeConfig, NodeEvent};
+        use nx_sync::NodeId;
+        use tokio::time::{Duration, timeout};
+        let events = RemoteEvents::default();
+        let sink = events.clone();
+        let (seen, mut read) = mpsc::channel(1);
+        let server_id = NodeId::new("server");
+        let mut server = Node::new(
+            NodeConfig::new(server_id.clone(), "127.0.0.1:0").with_event_channel_capacity(1),
+        );
+        server.set_guest_message_sink(move |topic, bytes| {
+            assert!(!sink.message(topic, bytes));
+            seen.try_send(()).unwrap();
+        });
+        let mut replica = server.take_event_receiver().unwrap();
+        let addr = server.start_listener().await.unwrap().to_string();
+        let client = Node::new(NodeConfig::new(NodeId::new("client"), "127.0.0.1:0"));
+        client.connect_to_peer(&addr).await.unwrap();
+        let send = |value| {
+            let client = &client;
+            let id = &server_id;
+            async move {
+                let frame = client
+                    .prepare_guest_message(id, "topic".into(), vec![value])
+                    .await
+                    .unwrap();
+                client.send_prepared_frame(frame).await.unwrap();
+            }
+        };
+        send(1).await;
+        timeout(Duration::from_secs(3), read.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replica.capacity(), 0);
+        let mut guest = events
+            .subscribe_network(NetworkFilter {
+                topic: Some("topic".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        send(2).await;
+        timeout(Duration::from_secs(3), read.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(guest.try_recv(), Ok(NetworkEvent::Message(bytes)) if bytes == [2]));
+        assert!(guest.try_recv().is_err());
+        assert!(matches!(
+            replica.try_recv(),
+            Ok(NodeEvent::PeerConnected { .. })
+        ));
+        assert!(replica.try_recv().is_err());
+        client.shutdown().await;
+        server.shutdown().await;
+    }
+
     #[test]
     fn network_queue_filters_before_admission_and_drops_only_incoming() {
         let events = RemoteEvents::default();
