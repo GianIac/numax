@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "nx-sdk"
-version = "0.1.6"
+version = "0.1.7"
 
 [[package]]
 name = "time_clock"
