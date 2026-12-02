@@ -231,6 +231,9 @@ remains tracked under `v0.1.11`.
 **Technical reference**:
 - [x] [Event Model](../design/event-model/) — implemented lifecycle and event delivery in Numax 0.1.7
 
+**Design doc**:
+- [x] `docs/design/event-model.md` as RFC
+
 **Module lifecycle**:
 - [x] Long-running module with event loop (`nx run --reactive`)
 - [x] `init()` called at startup
