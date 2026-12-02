@@ -1003,31 +1003,72 @@ fn reject_previous_protocol(
 #[test]
 #[ignore = "requires built distributed_counter.wasm, local TCP sockets and Unix signals"]
 fn sigterm_shutdown_preserves_counter_state() {
+    use std::time::{Duration, Instant};
+
     let wasm = assert_counter_wasm_exists();
     let data = temp_path("cli-sigterm-data");
     let nx = nx_bin();
+    let log_path = temp_path("cli-sigterm.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut node = NodeGuard(
+        Command::new(&nx)
+            .arg("run")
+            .arg(&wasm)
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--datastore-path")
+            .arg(&data)
+            .arg("--shutdown-timeout")
+            .arg("3s")
+            .env("RUST_LOG", "nx_core::runtime=debug")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("spawn SIGTERM node"),
+    );
 
-    let child = Command::new(&nx)
-        .arg("run")
-        .arg(&wasm)
-        .arg("--listen")
-        .arg("127.0.0.1:0")
-        .arg("--datastore-path")
-        .arg(&data)
-        .arg("--shutdown-timeout")
-        .arg("3s")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn SIGTERM node");
-
-    std::thread::sleep(std::time::Duration::from_millis(1500));
-    send_signal(child.id(), "TERM");
-    let output = child.wait_with_output().expect("wait SIGTERM node");
-    assert_success(&output, "SIGTERM node");
+    let read_log = || std::fs::read_to_string(&log_path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = node.0.try_wait().unwrap() {
+            panic!(
+                "SIGTERM node exited before readiness: {status}\n{}",
+                read_log()
+            );
+        }
+        let output = read_log();
+        if output.contains("shutdown signal handlers installed") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "handlers not installed: {output}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    send_signal(node.0.id(), "TERM");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = node.0.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "SIGTERM node exited with {status}: {}",
+                read_log()
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "SIGTERM node did not exit: {}",
+            read_log()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     let restart = restart_and_print_counter(&nx, &wasm, &data, "restart after SIGTERM");
     assert_printed_counter(&restart, "restart after SIGTERM", 2);
+    std::fs::remove_file(log_path).unwrap();
+    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[cfg(unix)]

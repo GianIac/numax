@@ -1762,6 +1762,7 @@ async fn sequenced_replay_paginates_and_recovers_maximum_guest_value_in_json() {
     )
     .await;
     wait_for_connected_peer(&target).await;
+    let requested = std::time::Instant::now();
     target
         .node
         .as_ref()
@@ -1774,14 +1775,24 @@ async fn sequenced_replay_paginates_and_recovers_maximum_guest_value_in_json() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if target.get_lww_register_value("large").await == Some(value.clone()) {
+            if target.get_lww_register_value("large").await.as_deref() == Some(value.as_slice()) {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("paged JSON recovery did not complete");
+    .unwrap_or_else(|_| {
+        panic!(
+            "paged JSON recovery did not complete after {:?}; progress={:?}",
+            requested.elapsed(),
+            target.handle().replication_progress()
+        )
+    });
+    eprintln!(
+        "paged JSON recovery after summary request: {:?}",
+        requested.elapsed()
+    );
     assert_eq!(target.get_counter_value("pages").await, 300);
     assert_eq!(
         target.handle().replication_progress().unwrap()[0].contiguous_sequence,
