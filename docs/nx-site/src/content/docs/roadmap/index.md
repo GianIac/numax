@@ -228,8 +228,8 @@ remains tracked under `v0.1.11`.
 
 **Goal**: modules become **long-running and reactive**.
 
-**Design doc**:
-- [x] `docs/design/event-model.md` as RFC
+**Technical reference**:
+- [x] [Event Model](../design/event-model/) — implemented lifecycle and event delivery in Numax 0.1.7
 
 **Module lifecycle**:
 - [x] Long-running module with event loop (`nx run --reactive`)
@@ -245,7 +245,7 @@ remains tracked under `v0.1.11`.
 
 **Guest SDK**:
 - [x] Macro `nx_sdk::on_remote_op!` for exact-key registration
-- [x] Example `examples/reactive_dashboard/` - guest reads the local counter after remote apply
+- [x] Example `examples/reactive_dashboard/` - warehouse guest reacts to stock updates from two shops after remote apply
 
 **Closing criterion**:
 > A reactive module receives an op from a peer, runs custom logic (e.g. sends a notification), and the example is documented step-by-step.

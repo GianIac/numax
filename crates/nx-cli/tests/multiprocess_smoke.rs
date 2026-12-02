@@ -482,6 +482,24 @@ impl Drop for NodeGuard {
 }
 
 #[cfg(unix)]
+fn wait_for_node_log(node: &mut NodeGuard, log_path: &Path, marker: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let log = std::fs::read_to_string(log_path).unwrap();
+        assert!(node.0.try_wait().unwrap().is_none(), "{log}");
+        if log.contains(marker) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing {marker} in {}: {log}",
+            log_path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
 #[test]
 #[ignore = "requires compiled examples/reactive_dashboard WASM"]
 fn reactive_dashboard_reads_remote_counter_on_second_node() {
@@ -509,20 +527,8 @@ fn reactive_dashboard_reads_remote_counter_on_second_node() {
         )
     };
     let mut subscriber = spawn("subscriber", &["--reactive", "--listen", &listen]);
-    let wait = |node: &mut NodeGuard, name, marker: &str| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            let log = std::fs::read_to_string(root.join(name)).unwrap();
-            assert!(node.0.try_wait().unwrap().is_none(), "{log}");
-            if log.contains(marker) {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "missing {marker}: {log}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+    let wait = |node: &mut NodeGuard, name: &str, marker: &str| {
+        wait_for_node_log(node, &root.join(name), marker);
     };
     wait(&mut subscriber, "subscriber", "reactive module ready");
     let writer = spawn("writer", &["--listen", &free_addr(), "--peer", &listen]);
@@ -549,6 +555,121 @@ fn reactive_dashboard_reads_remote_counter_on_second_node() {
     );
     drop(sender);
     drop(subscriber);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires compiled distributed_inventory and inventory_watch WASM"]
+fn reactive_inventory_opens_and_clears_one_reorder_alert_for_two_shops() {
+    use std::time::{Duration, Instant};
+
+    let workspace = workspace_root();
+    let inventory = workspace.join(
+        "examples/distributed_inventory/target/wasm32-unknown-unknown/release/distributed_inventory.wasm",
+    );
+    let watch = workspace.join(
+        "examples/reactive_dashboard/target/wasm32-unknown-unknown/release/examples/inventory_watch.wasm",
+    );
+    for guest in [&inventory, &watch] {
+        assert!(guest.is_file(), "build the guest at {}", guest.display());
+    }
+    let root = temp_path("reactive-inventory");
+    std::fs::create_dir(&root).unwrap();
+    let listen = free_addr();
+    let spawn = |guest: &Path, store: &str, log_path: &Path, args: &[&str], action: &str| {
+        let log = std::fs::File::create(log_path).unwrap();
+        NodeGuard(
+            Command::new(nx_bin())
+                .arg("run")
+                .arg(guest)
+                .args(args)
+                .arg("--datastore-path")
+                .arg(root.join(store))
+                .env("NX_INVENTORY_ACTION", action)
+                .env("RUST_LOG", "nx_core::runtime=debug")
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let warehouse_log = root.join("warehouse.log");
+    let mut warehouse = spawn(
+        &watch,
+        "warehouse",
+        &warehouse_log,
+        &["--reactive", "--listen", &listen],
+        "",
+    );
+    wait_for_node_log(&mut warehouse, &warehouse_log, "reactive module ready");
+    let steps = [
+        ("north", "restock", "stock=10 OK"),
+        ("north", "sale", "stock=6 OK"),
+        ("south", "sale", "stock=2 REORDER"),
+        ("north", "return", "stock=4 BELOW THRESHOLD"),
+        ("south", "restock", "stock=14 STOCK RESTORED"),
+    ];
+    let stop = |mut writer: NodeGuard, log_path: &Path| {
+        send_signal(writer.0.id(), "TERM");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = writer.0.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "{} exited with {status}",
+                    log_path.display()
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{} did not exit",
+                log_path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut north_sale = None;
+    for (index, (shop, action, expected)) in steps.iter().enumerate() {
+        let writer_log = root.join(format!("{index}-{shop}-{action}.log"));
+        let mut writer = spawn(
+            &inventory,
+            shop,
+            &writer_log,
+            &["--listen", "127.0.0.1:0", "--peer", &listen],
+            action,
+        );
+        wait_for_node_log(
+            &mut writer,
+            &writer_log,
+            "shutdown signal handlers installed",
+        );
+        wait_for_node_log(
+            &mut warehouse,
+            &warehouse_log,
+            &format!("[guest] inventory:sku-1 {expected}"),
+        );
+        match (*shop, *action) {
+            ("north", "sale") => north_sale = Some((writer, writer_log)),
+            ("south", "sale") => {
+                let (north, log_path) = north_sale.take().expect("North sale node is running");
+                stop(north, &log_path);
+                stop(writer, &writer_log);
+            }
+            _ => stop(writer, &writer_log),
+        }
+    }
+    let log = std::fs::read_to_string(&warehouse_log).unwrap();
+    let observed: Vec<_> = log
+        .lines()
+        .filter_map(|line| {
+            line.split_once("[guest] inventory:sku-1 ")
+                .map(|(_, state)| state)
+        })
+        .collect();
+    assert_eq!(observed, steps.map(|(_, _, state)| state));
+    drop(warehouse);
     std::fs::remove_dir_all(root).unwrap();
 }
 
