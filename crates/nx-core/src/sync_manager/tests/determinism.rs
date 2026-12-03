@@ -146,6 +146,7 @@ impl Runner {
                 true,
             );
             let context = Arc::new(NodeEventContext {
+                remote_events: manager.remote_events.clone(),
                 repair_budget: repair_budget.clone(),
                 recovery_rotation: None,
                 history_cursors: manager.history_cursors.clone(),

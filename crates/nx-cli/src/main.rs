@@ -230,6 +230,10 @@ enum Cli {
         /// Path to the .wasm module
         module: PathBuf,
 
+        /// Keep a guest with init and shutdown exports alive until a shutdown signal.
+        #[arg(long, conflicts_with_all = ["settle_for", "wait_before_run", "print_gcounter", "print_pncounter", "print_lww_register", "print_lww_map", "print_orset", "print_rga"])]
+        reactive: bool,
+
         #[command(flatten)]
         node: NodeArgs,
 
@@ -464,6 +468,7 @@ async fn real_main(cli: Cli) -> Result<()> {
     match cli {
         Cli::Run {
             module,
+            reactive,
             node,
             settle_for,
             wait_before_run,
@@ -507,6 +512,9 @@ async fn real_main(cli: Cli) -> Result<()> {
             let run_result: Result<()> = async {
                 rt.start_observability().await?;
                 rt.start_sync().await?;
+                if reactive {
+                    return rt.run_reactive(&bytes).await;
+                }
                 if let Some(duration) = wait_before_run {
                     rt.wait_before_run(duration).await?;
                 }

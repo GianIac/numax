@@ -56,6 +56,17 @@ mock_unexpected_host_call!(env_get(key_ptr: u32, key_len: u32, out_ptr: u32, out
 mock_unexpected_host_call!(module_id(out_ptr: u32, out_cap: u32));
 mock_unexpected_host_call!(net_node_id(out_ptr: u32, out_cap: u32));
 mock_unexpected_host_call!(net_peers(out_ptr: u32, out_cap: u32));
+mock_unexpected_host_call!(event_read(ptr: u32, capacity: u32));
+mock_unexpected_host_call!(
+    net_send_to(
+        peer: u32,
+        peer_len: u32,
+        topic: u32,
+        topic_len: u32,
+        payload: u32,
+        payload_len: u32,
+    )
+);
 mock_unexpected_host_call!(random_bytes(out_ptr: u32, out_len: u32));
 mock_unexpected_host_call!(db_get(key_ptr: u32, key_len: u32, out_ptr: u32, out_cap: u32));
 mock_unexpected_host_call!(

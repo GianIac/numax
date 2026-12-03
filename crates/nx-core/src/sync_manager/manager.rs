@@ -95,6 +95,7 @@ async fn receive_scheduled_node_event(
 /// Clonable, cheap handle to the SyncManager exposed to host calls.
 #[derive(Clone)]
 pub struct SyncHandle {
+    guest_outbox: GuestOutbox,
     local_writes: Arc<LocalWrites>,
     storage_executor: crate::peer_io::StorageExecutor,
     local_limits: LocalTransportLimits,
@@ -209,6 +210,36 @@ impl PartialEq<AcceptedLocalOp> for Op {
 }
 
 impl SyncHandle {
+    #[cfg(test)]
+    pub(crate) fn guest_transport_for_test(
+        &self,
+    ) -> (Arc<Node>, mpsc::Sender<nx_net::PreparedFrame>) {
+        let (node, sender) = self.guest_outbox.borrow().clone().unwrap();
+        (node.upgrade().unwrap(), sender)
+    }
+    pub(crate) async fn enqueue_message(
+        &self,
+        id: NodeId,
+        topic: String,
+        payload: Vec<u8>,
+    ) -> Result<(), i32> {
+        let (node, sender) = self.guest_outbox.borrow().clone().ok_or(-5)?;
+        let permit = sender.try_reserve().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => -7,
+            mpsc::error::TrySendError::Closed(_) => -5,
+        })?;
+        let frame = node
+            .upgrade()
+            .ok_or(-5)?
+            .prepare_guest_message(&id, topic, payload)
+            .await
+            .map_err(|error| match error {
+                nx_net::NetError::PeerDisconnected(_) => -6,
+                _ => -3,
+            })?;
+        permit.send(frame);
+        Ok(())
+    }
     async fn local_mutation<R: Send + Sync + 'static, T: Send + 'static>(
         &self,
         registry: Arc<RwLock<R>>,
@@ -1081,7 +1112,13 @@ async fn run_recovery_scan(
     .map_err(|error| ControlError::Storage(error.to_string()))
 }
 
+type GuestOutbox =
+    watch::Sender<Option<(std::sync::Weak<Node>, mpsc::Sender<nx_net::PreparedFrame>)>>;
+
 pub struct SyncManager {
+    guest_outbox: GuestOutbox,
+    guest_writer: Option<JoinHandle<()>>,
+    pub(crate) remote_events: crate::remote_events::RemoteEvents,
     local_writes: Arc<LocalWrites>,
     storage_executor: crate::peer_io::StorageExecutor,
     clock: Arc<dyn crate::peer_io::clock::Clock>,
@@ -1274,6 +1311,9 @@ impl SyncManager {
 
         Ok(Self {
             local_writes: Arc::new(LocalWrites::default()),
+            remote_events: Default::default(),
+            guest_outbox: Default::default(),
+            guest_writer: None,
             storage_executor: crate::peer_io::StorageExecutor::Blocking,
             clock: Arc::new(crate::peer_io::clock::SystemClock),
             ids: Arc::new(crate::peer_io::random::UuidIds),
@@ -1331,6 +1371,7 @@ impl SyncManager {
     /// Build a clonable handle exposing the op channel and the counter registry.
     pub fn handle(&self) -> SyncHandle {
         SyncHandle {
+            guest_outbox: self.guest_outbox.clone(),
             local_writes: Arc::clone(&self.local_writes),
             storage_executor: self.storage_executor,
             local_limits: LocalTransportLimits {
@@ -1405,6 +1446,13 @@ impl SyncManager {
         }
 
         let mut node = Node::try_new_with_bootstrap_server(node_config, bootstrap_server)?;
+        let events = self.remote_events.clone();
+        let metrics = self.metrics.clone();
+        node.set_guest_message_sink(move |topic, payload| {
+            if events.message(topic, payload) {
+                metrics.record_remote_event_drops(1);
+            }
+        });
         if priority_event_capacity > 0 {
             node.enable_priority_event_channel(priority_event_capacity)?;
         }
@@ -1530,6 +1578,24 @@ impl SyncManager {
         }
         self.membership = Some(membership);
         self.node = Some(Arc::clone(&node));
+        let (sender, mut receiver) = mpsc::channel(64);
+        self.guest_outbox
+            .send_replace(Some((Arc::downgrade(&node), sender)));
+        let writer_node = node.clone();
+        let mut writer_stop = self.shutdown_tx.subscribe();
+        self.guest_writer = Some(tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! { biased; _ = writer_stop.changed() => break, frame = receiver.recv() => match frame { Some(frame) => frame, None => break } };
+                let result = tokio::select! {
+                    biased;
+                    _ = writer_stop.changed() => break,
+                    result = writer_node.send_prepared_frame(frame) => result,
+                };
+                if let Err(error) = result {
+                    tracing::debug!(%error, "direct guest message not delivered");
+                }
+            }
+        }));
 
         let (forward_tx, forward_rx) = super::delivery::named_channel(
             self.config.queued_ops_limit.max(1),
@@ -1545,6 +1611,7 @@ impl SyncManager {
         let (recovery_rotation_tx, recovery_rotation_rx) =
             watch::channel(super::types::RecoveryRotation::default());
         let event_context = NodeEventContext {
+            remote_events: self.remote_events.clone(),
             repair_budget: Arc::clone(&repair_budget),
             recovery_rotation: Some(recovery_rotation_tx),
             history_cursors: Arc::clone(&self.history_cursors),
@@ -1870,6 +1937,8 @@ impl SyncManager {
         join_task(&mut self.broadcast_task, "broadcast").await;
         join_task(&mut self.forward_task, "forward").await;
         join_task(&mut self.event_task, "event").await;
+        self.guest_outbox.send_replace(None);
+        join_task(&mut self.guest_writer, "guest writer").await;
         join_task(&mut self.reconnect_task, "reconnect").await;
         join_task(&mut self.anti_entropy_task, "anti-entropy").await;
 

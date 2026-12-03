@@ -74,6 +74,7 @@ pub struct RuntimeMetrics {
     remote_ops_duplicate_total: AtomicU64,
     remote_op_batches_total: AtomicU64,
     remote_op_apply_errors_total: AtomicU64,
+    remote_event_drops: AtomicU64,
     remote_op_batch_apply_duration: DurationHistogram,
     wasm_modules: Mutex<BTreeMap<String, WasmModuleMetrics>>,
     ready: AtomicBool,
@@ -149,6 +150,13 @@ struct DurationHistogramSnapshot {
 }
 
 impl RuntimeMetrics {
+    pub(crate) fn record_remote_event_drops(&self, count: usize) {
+        if count != 0 {
+            self.remote_event_drops
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) async fn refresh_recovery(self: &Arc<Self>, store: Arc<NxStore>) {
         {
             let Ok(mut last) = self.recovery_sample.lock() else {
@@ -415,6 +423,7 @@ impl RuntimeMetrics {
             remote_ops_duplicate_total: self.remote_ops_duplicate_total.load(Ordering::Relaxed),
             remote_op_batches_total: self.remote_op_batches_total.load(Ordering::Relaxed),
             remote_op_apply_errors_total: self.remote_op_apply_errors_total.load(Ordering::Relaxed),
+            remote_event_drops: self.remote_event_drops.load(Ordering::Relaxed),
             remote_op_batch_apply_duration: self.remote_op_batch_apply_duration.snapshot(),
             store_keys: store_stats.keys,
             store_bytes: store_stats.bytes,
@@ -487,6 +496,7 @@ struct MetricsSnapshot {
     remote_ops_duplicate_total: u64,
     remote_op_batches_total: u64,
     remote_op_apply_errors_total: u64,
+    remote_event_drops: u64,
     remote_op_batch_apply_duration: DurationHistogramSnapshot,
     store_keys: u64,
     store_bytes: u64,
@@ -654,6 +664,9 @@ fn render_metrics(snapshot: MetricsSnapshot) -> String {
          # HELP numax_remote_op_apply_errors_total Remote operation batches that failed during apply or persistence\n\
          # TYPE numax_remote_op_apply_errors_total counter\n\
          numax_remote_op_apply_errors_total {}\n\
+         # HELP numax_remote_event_drops_total Remote callback notifications dropped because the queue was full\n\
+         # TYPE numax_remote_event_drops_total counter\n\
+         numax_remote_event_drops_total {}\n\
          # HELP numax_store_keys Keys in the local store\n\
          # TYPE numax_store_keys gauge\n\
          numax_store_keys {}\n\
@@ -675,6 +688,7 @@ fn render_metrics(snapshot: MetricsSnapshot) -> String {
         snapshot.remote_ops_duplicate_total,
         snapshot.remote_op_batches_total,
         snapshot.remote_op_apply_errors_total,
+        snapshot.remote_event_drops,
         snapshot.store_keys,
         snapshot.store_bytes
     );
@@ -836,6 +850,7 @@ mod tests {
             remote_ops_duplicate_total: 2,
             remote_op_batches_total: 3,
             remote_op_apply_errors_total: 1,
+            remote_event_drops: 0,
             remote_op_batch_apply_duration: DurationHistogramSnapshot::default(),
             store_keys: 3,
             store_bytes: 42,

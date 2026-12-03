@@ -202,6 +202,7 @@ async fn apply_ops(
 
     let store = Arc::clone(context.store);
     let metrics = Arc::clone(context.metrics);
+    let remote_events = context.remote_events.clone();
     let seen_ops_next_sequence = Arc::clone(context.seen_ops_next_sequence);
     let op_log_next_sequence = Arc::clone(context.op_log_next_sequence);
     let op_log_limit = context.op_log_limit;
@@ -438,6 +439,26 @@ async fn apply_ops(
             );
         }
 
+        let subscription = remote_events.current();
+        drop((
+            sequence_lease,
+            seen,
+            log,
+            counters,
+            pncounters,
+            lww_registers,
+            lww_maps,
+            orsets,
+            rgas,
+        ));
+        if let Some(subscription) = subscription {
+            let dropped = plans
+                .iter()
+                .filter_map(|plan| subscription.matching_kind(&plan.op.kind))
+                .filter(|kind| subscription.enqueue(*kind))
+                .count();
+            metrics.record_remote_event_drops(dropped);
+        }
         Ok(forward_entries)
     };
     #[cfg(test)]
@@ -801,6 +822,7 @@ mod tests {
         let rgas = Arc::new(RwLock::new(HashMap::new()));
         let metrics = metrics();
         let context = RemoteOpApplyContext {
+            remote_events: Default::default(),
             storage_executor: crate::peer_io::StorageExecutor::Blocking,
             counters,
             pncounters: &pncounters,

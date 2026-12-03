@@ -215,6 +215,57 @@ fn restart_and_print_counter(nx: &Path, wasm: &Path, data_dir: &Path, label: &st
 
 #[cfg(unix)]
 #[test]
+fn reactive_guest_without_sync_stops_on_sigint() {
+    let directory = temp_path("reactive-sigint");
+    std::fs::create_dir(&directory).unwrap();
+    let guest = directory.join("guest.wat");
+    std::fs::write(
+        &guest,
+        br#"(module
+        (import "nx" "host_log" (func $log (param i32 i32)))
+        (memory (export "memory") 1) (data (i32.const 0) "stopped")
+        (func (export "run") unreachable) (func (export "init"))
+        (func (export "shutdown") (call $log (i32.const 0) (i32.const 7))))"#,
+    )
+    .unwrap();
+    let log_path = directory.join("node.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut node = Command::new(nx_bin())
+        .args(["run", "--reactive"])
+        .arg(guest)
+        .arg("--datastore-path")
+        .arg(directory.join("db"))
+        .env("RUST_LOG", "nx_core=info")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut signalled = false;
+    loop {
+        let output = std::fs::read_to_string(&log_path).unwrap();
+        if let Some(status) = node.try_wait().unwrap() {
+            let output = std::fs::read_to_string(&log_path).unwrap();
+            assert!(signalled && status.success(), "{status}: {output}");
+            assert_eq!(output.matches("[guest] stopped").count(), 1, "{output}");
+            break;
+        }
+        if !signalled && output.contains("reactive module ready") {
+            send_signal(node.id(), "INT");
+            signalled = true;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = node.kill();
+            let _ = node.wait();
+            panic!("reactive lifecycle timed out: {output}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn serve_without_module_waits_for_sigterm_and_shuts_down_cleanly() {
     let data_dir = temp_path("serve-no-module");
     let log_path = temp_path("serve-no-module.log");
@@ -420,17 +471,211 @@ fn serve_starts_authenticated_management_listener_and_stops_it_on_sigterm() {
 }
 
 #[cfg(unix)]
+struct NodeGuard(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for NodeGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_node_log(node: &mut NodeGuard, log_path: &Path, marker: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let log = std::fs::read_to_string(log_path).unwrap();
+        assert!(node.0.try_wait().unwrap().is_none(), "{log}");
+        if log.contains(marker) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing {marker} in {}: {log}",
+            log_path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
 #[test]
-fn management_cancels_looping_guests_on_timeout_and_shutdown() {
-    // Keep the test bounded even if a guest monopolizes the daemon's only worker.
-    struct NodeGuard(std::process::Child);
-    impl Drop for NodeGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+#[ignore = "requires compiled examples/reactive_dashboard WASM"]
+fn reactive_dashboard_reads_remote_counter_on_second_node() {
+    let guest = workspace_root().join(
+        "examples/reactive_dashboard/target/wasm32-unknown-unknown/release/reactive_dashboard.wasm",
+    );
+    assert!(guest.is_file(), "build the reactive_dashboard WASM first");
+    let root = temp_path("reactive-counter");
+    std::fs::create_dir(&root).unwrap();
+    let listen = free_addr();
+    let spawn = |name: &str, args: &[&str]| {
+        let log = std::fs::File::create(root.join(name)).unwrap();
+        NodeGuard(
+            Command::new(nx_bin())
+                .arg("run")
+                .arg(&guest)
+                .args(args)
+                .arg("--datastore-path")
+                .arg(root.join(format!("{name}-db")))
+                .env("RUST_LOG", "nx_core=info")
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut subscriber = spawn("subscriber", &["--reactive", "--listen", &listen]);
+    let wait = |node: &mut NodeGuard, name: &str, marker: &str| {
+        wait_for_node_log(node, &root.join(name), marker);
+    };
+    wait(&mut subscriber, "subscriber", "reactive module ready");
+    let writer = spawn("writer", &["--listen", &free_addr(), "--peer", &listen]);
+    wait(
+        &mut subscriber,
+        "subscriber",
+        "[guest] dashboard:visits = 1",
+    );
+    drop(writer);
+    wait(
+        &mut subscriber,
+        "subscriber",
+        "[guest] dashboard disconnected:",
+    );
+    wait(&mut subscriber, "subscriber", "[guest] dashboard tick:");
+    let sender = spawn(
+        "sender",
+        &["--reactive", "--listen", &free_addr(), "--peer", &listen],
+    );
+    wait(
+        &mut subscriber,
+        "subscriber",
+        "[guest] dashboard received binary probe",
+    );
+    drop(sender);
+    drop(subscriber);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires compiled distributed_inventory and inventory_watch WASM"]
+fn reactive_inventory_opens_and_clears_one_reorder_alert_for_two_shops() {
+    use std::time::{Duration, Instant};
+
+    let workspace = workspace_root();
+    let inventory = workspace.join(
+        "examples/distributed_inventory/target/wasm32-unknown-unknown/release/distributed_inventory.wasm",
+    );
+    let watch = workspace.join(
+        "examples/reactive_dashboard/target/wasm32-unknown-unknown/release/examples/inventory_watch.wasm",
+    );
+    for guest in [&inventory, &watch] {
+        assert!(guest.is_file(), "build the guest at {}", guest.display());
+    }
+    let root = temp_path("reactive-inventory");
+    std::fs::create_dir(&root).unwrap();
+    let listen = free_addr();
+    let spawn = |guest: &Path, store: &str, log_path: &Path, args: &[&str], action: &str| {
+        let log = std::fs::File::create(log_path).unwrap();
+        NodeGuard(
+            Command::new(nx_bin())
+                .arg("run")
+                .arg(guest)
+                .args(args)
+                .arg("--datastore-path")
+                .arg(root.join(store))
+                .env("NX_INVENTORY_ACTION", action)
+                .env("RUST_LOG", "nx_core::runtime=debug")
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let warehouse_log = root.join("warehouse.log");
+    let mut warehouse = spawn(
+        &watch,
+        "warehouse",
+        &warehouse_log,
+        &["--reactive", "--listen", &listen],
+        "",
+    );
+    wait_for_node_log(&mut warehouse, &warehouse_log, "reactive module ready");
+    let steps = [
+        ("north", "restock", "stock=10 OK"),
+        ("north", "sale", "stock=6 OK"),
+        ("south", "sale", "stock=2 REORDER"),
+        ("north", "return", "stock=4 BELOW THRESHOLD"),
+        ("south", "restock", "stock=14 STOCK RESTORED"),
+    ];
+    let stop = |mut writer: NodeGuard, log_path: &Path| {
+        send_signal(writer.0.id(), "TERM");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = writer.0.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "{} exited with {status}",
+                    log_path.display()
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{} did not exit",
+                log_path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut north_sale = None;
+    for (index, (shop, action, expected)) in steps.iter().enumerate() {
+        let writer_log = root.join(format!("{index}-{shop}-{action}.log"));
+        let mut writer = spawn(
+            &inventory,
+            shop,
+            &writer_log,
+            &["--listen", "127.0.0.1:0", "--peer", &listen],
+            action,
+        );
+        wait_for_node_log(
+            &mut writer,
+            &writer_log,
+            "shutdown signal handlers installed",
+        );
+        wait_for_node_log(
+            &mut warehouse,
+            &warehouse_log,
+            &format!("[guest] inventory:sku-1 {expected}"),
+        );
+        match (*shop, *action) {
+            ("north", "sale") => north_sale = Some((writer, writer_log)),
+            ("south", "sale") => {
+                let (north, log_path) = north_sale.take().expect("North sale node is running");
+                stop(north, &log_path);
+                stop(writer, &writer_log);
+            }
+            _ => stop(writer, &writer_log),
         }
     }
+    let log = std::fs::read_to_string(&warehouse_log).unwrap();
+    let observed: Vec<_> = log
+        .lines()
+        .filter_map(|line| {
+            line.split_once("[guest] inventory:sku-1 ")
+                .map(|(_, state)| state)
+        })
+        .collect();
+    assert_eq!(observed, steps.map(|(_, _, state)| state));
+    drop(warehouse);
+    std::fs::remove_dir_all(root).unwrap();
+}
 
+#[cfg(unix)]
+#[test]
+fn management_cancels_looping_guests_on_timeout_and_shutdown() {
     let data_dir = temp_path("management-loop-data");
     let config_path = temp_path("management-loop.toml");
     let token_path = temp_path("management-loop-token");
@@ -686,29 +931,50 @@ fn two_nx_run_processes_converge_distributed_counter() {
 #[ignore = "requires v0.1.5 nx binary, built distributed_counter.wasm and local TCP sockets"]
 fn different_protocol_versions_reject_connection_without_exchanging_ops() {
     for format in ["json", "bincode"] {
-        reject_previous_protocol(format);
+        reject_previous_protocol(format, nx_bin(), previous_nx_bin(), true);
     }
 }
 
-fn reject_previous_protocol(format: &str) {
+#[test]
+#[ignore = "requires v0.1.6 binary and compiled counter guest"]
+fn protocol_ten_rejects_released_protocol_nine() {
+    let binary = PathBuf::from(
+        std::env::var_os("NUMAX_PROTOCOL_9_BIN")
+            .expect("set NUMAX_PROTOCOL_9_BIN to the v0.1.6 binary"),
+    );
+    for format in ["json", "bincode"] {
+        reject_previous_protocol(format, nx_bin(), binary.clone(), false);
+        reject_previous_protocol(format, binary.clone(), nx_bin(), false);
+    }
+}
+
+fn reject_previous_protocol(
+    format: &str,
+    current_nx: PathBuf,
+    previous_nx: PathBuf,
+    check_migration: bool,
+) {
     let wasm = assert_counter_wasm_exists();
 
     let current_addr = free_addr();
     let previous_addr = free_addr();
     let current_data = temp_path("protocol-current");
-    let previous_data = temp_path("protocol-v0.1.5");
-    let current_nx = nx_bin();
-    let previous_nx = previous_nx_bin();
-
-    let current_node = Command::new(&current_nx)
+    let previous_data = temp_path("protocol-previous");
+    let mut listener = Command::new(&current_nx);
+    if check_migration {
+        listener
+            .args(["run"])
+            .arg(&wasm)
+            .arg("--peer")
+            .arg(&previous_addr);
+    } else {
+        listener.arg("run").arg(&wasm);
+    }
+    let current_node = listener
         .env("RUST_LOG", "nx_net=error")
         .env("NX_SERIALIZATION_FORMAT", format)
-        .arg("run")
-        .arg(&wasm)
         .arg("--listen")
         .arg(&current_addr)
-        .arg("--peer")
-        .arg(&previous_addr)
         .arg("--datastore-path")
         .arg(&current_data)
         .arg("--wait-before-run")
@@ -722,7 +988,14 @@ fn reject_previous_protocol(format: &str) {
         .spawn()
         .expect("spawn current protocol node");
 
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::net::TcpStream::connect(&current_addr).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "protocol listener did not start"
+        );
+        std::thread::yield_now();
+    }
 
     let previous_output = Command::new(&previous_nx)
         .env("RUST_LOG", "nx_net=error")
@@ -768,6 +1041,11 @@ fn reject_previous_protocol(format: &str) {
         "neither node reported the protocol mismatch\ncurrent stdout:\n{current_stdout}\ncurrent stderr:\n{current_stderr}\nprevious stdout:\n{previous_stdout}\nprevious stderr:\n{previous_stderr}"
     );
     // The current schema prevents the old runtime from bypassing sequence tracking on downgrade.
+    if !check_migration {
+        std::fs::remove_dir_all(current_data).unwrap();
+        std::fs::remove_dir_all(previous_data).unwrap();
+        return;
+    }
     let downgraded = Command::new(&previous_nx)
         .arg("run")
         .arg(&wasm)
@@ -846,31 +1124,72 @@ fn reject_previous_protocol(format: &str) {
 #[test]
 #[ignore = "requires built distributed_counter.wasm, local TCP sockets and Unix signals"]
 fn sigterm_shutdown_preserves_counter_state() {
+    use std::time::{Duration, Instant};
+
     let wasm = assert_counter_wasm_exists();
     let data = temp_path("cli-sigterm-data");
     let nx = nx_bin();
+    let log_path = temp_path("cli-sigterm.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut node = NodeGuard(
+        Command::new(&nx)
+            .arg("run")
+            .arg(&wasm)
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--datastore-path")
+            .arg(&data)
+            .arg("--shutdown-timeout")
+            .arg("3s")
+            .env("RUST_LOG", "nx_core::runtime=debug")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("spawn SIGTERM node"),
+    );
 
-    let child = Command::new(&nx)
-        .arg("run")
-        .arg(&wasm)
-        .arg("--listen")
-        .arg("127.0.0.1:0")
-        .arg("--datastore-path")
-        .arg(&data)
-        .arg("--shutdown-timeout")
-        .arg("3s")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn SIGTERM node");
-
-    std::thread::sleep(std::time::Duration::from_millis(1500));
-    send_signal(child.id(), "TERM");
-    let output = child.wait_with_output().expect("wait SIGTERM node");
-    assert_success(&output, "SIGTERM node");
+    let read_log = || std::fs::read_to_string(&log_path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = node.0.try_wait().unwrap() {
+            panic!(
+                "SIGTERM node exited before readiness: {status}\n{}",
+                read_log()
+            );
+        }
+        let output = read_log();
+        if output.contains("shutdown signal handlers installed") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "handlers not installed: {output}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    send_signal(node.0.id(), "TERM");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = node.0.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "SIGTERM node exited with {status}: {}",
+                read_log()
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "SIGTERM node did not exit: {}",
+            read_log()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     let restart = restart_and_print_counter(&nx, &wasm, &data, "restart after SIGTERM");
     assert_printed_counter(&restart, "restart after SIGTERM", 2);
+    std::fs::remove_file(log_path).unwrap();
+    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[cfg(unix)]

@@ -1,0 +1,20 @@
+[package]
+name = "reactive_dashboard"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[[example]]
+name = "inventory_watch"
+crate-type = ["cdylib"]
+
+[dependencies]
+nx-sdk = { path = "../../crates/nx-sdk" }
+
+[profile.release]
+panic = "abort"
+
+[workspace]

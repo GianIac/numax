@@ -112,6 +112,73 @@ async fn net_peers_impl(mut caller: Caller<'_, HostState>, out_ptr: u32, out_cap
 }
 
 pub fn add_to_linker(linker: &mut Linker<HostState>) -> Result<()> {
+    linker.func_wrap_async(
+        "nx",
+        "net_send_to",
+        |mut caller: Caller<'_, HostState>,
+         (peer_ptr, peer_len, topic_ptr, topic_len, data_ptr, data_len): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        )| {
+            Box::new(async move {
+                let Some(handle) = caller.data().sync_handle.clone() else {
+                    return ERR_SYNC_DISABLED;
+                };
+                if !(1..=8192).contains(&peer_len)
+                    || !(1..=nx_net::MAX_GUEST_TOPIC as u32).contains(&topic_len)
+                    || data_len > nx_net::MAX_GUEST_PAYLOAD as u32
+                {
+                    return -3;
+                }
+                let Some(memory) = get_memory(&mut caller) else {
+                    return -3;
+                };
+                let data = memory.data(&caller);
+                let slice = |ptr: u32, len: u32| data.get(ptr as usize..)?.get(..len as usize);
+                let text = |ptr, len| std::str::from_utf8(slice(ptr, len)?).ok();
+                let (Some(peer), Some(topic), Some(payload)) = (
+                    text(peer_ptr, peer_len),
+                    text(topic_ptr, topic_len),
+                    slice(data_ptr, data_len),
+                ) else {
+                    return -3;
+                };
+                handle
+                    .enqueue_message(NodeId::new(peer), topic.to_owned(), payload.to_vec())
+                    .await
+                    .err()
+                    .unwrap_or(0)
+            })
+        },
+    )?;
+    linker.func_wrap(
+        "nx",
+        "event_read",
+        |mut caller: Caller<'_, HostState>, ptr: u32, capacity: u32| -> i32 {
+            let Some(memory) = get_memory(&mut caller) else {
+                return ERR_INTERNAL;
+            };
+            let (memory, state) = memory.data_and_store_mut(&mut caller);
+            let Some(bytes) = state.callback_bytes.as_deref() else {
+                return ERR_INTERNAL;
+            };
+            if bytes.len() > capacity as usize {
+                return ERR_BUF_TOO_SMALL;
+            }
+            let Some(output) = memory
+                .get_mut(ptr as usize..)
+                .and_then(|tail| tail.get_mut(..bytes.len()))
+            else {
+                return ERR_INTERNAL;
+            };
+            output.copy_from_slice(bytes);
+            bytes.len() as i32
+        },
+    )?;
     linker.func_wrap(
         "nx",
         "net_node_id",

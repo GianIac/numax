@@ -114,6 +114,7 @@ pub(super) async fn traced_shutdown(manager: &mut SyncManager) {
 
 pub(super) fn remote_apply_context(manager: &SyncManager) -> RemoteOpApplyContext<'_> {
     RemoteOpApplyContext {
+        remote_events: manager.remote_events.clone(),
         storage_executor: crate::peer_io::StorageExecutor::Blocking,
         counters: &manager.counters,
         pncounters: &manager.pncounters,
@@ -357,6 +358,7 @@ pub(super) fn test_event_context(
     peer_health: Arc<RwLock<HashMap<String, PeerHealth>>>,
 ) -> NodeEventContext {
     NodeEventContext {
+        remote_events: Default::default(),
         repair_budget: Arc::new(std::sync::Mutex::new(
             crate::sync_manager::delivery::RepairBudget::new(StdInstant::now()),
         )),
@@ -405,6 +407,7 @@ pub(super) async fn apply_remote_op_for_test(
     let rgas = Arc::new(RwLock::new(HashMap::new()));
     let metrics = metrics();
     let context = RemoteOpApplyContext {
+        remote_events: Default::default(),
         storage_executor: crate::peer_io::StorageExecutor::Blocking,
         counters,
         pncounters: &pncounters,
@@ -441,6 +444,7 @@ pub(super) async fn apply_remote_pncounter_op_for_test(
     let rgas = Arc::new(RwLock::new(HashMap::new()));
     let metrics = metrics();
     let context = RemoteOpApplyContext {
+        remote_events: Default::default(),
         storage_executor: crate::peer_io::StorageExecutor::Blocking,
         counters: &counters,
         pncounters,
@@ -477,6 +481,7 @@ pub(super) async fn apply_remote_lww_register_op_for_test(
     let rgas = Arc::new(RwLock::new(HashMap::new()));
     let metrics = metrics();
     let context = RemoteOpApplyContext {
+        remote_events: Default::default(),
         storage_executor: crate::peer_io::StorageExecutor::Blocking,
         counters: &counters,
         pncounters: &pncounters,
@@ -513,6 +518,7 @@ pub(super) async fn apply_remote_lww_map_op_for_test(
     let rgas = Arc::new(RwLock::new(HashMap::new()));
     let metrics = metrics();
     let context = RemoteOpApplyContext {
+        remote_events: Default::default(),
         storage_executor: crate::peer_io::StorageExecutor::Blocking,
         counters: &counters,
         pncounters: &pncounters,
@@ -549,6 +555,7 @@ pub(super) async fn apply_remote_orset_op_for_test(
     let rgas = Arc::new(RwLock::new(HashMap::new()));
     let metrics = metrics();
     let context = RemoteOpApplyContext {
+        remote_events: Default::default(),
         storage_executor: crate::peer_io::StorageExecutor::Blocking,
         counters: &counters,
         pncounters: &pncounters,
@@ -585,6 +592,7 @@ pub(super) async fn apply_remote_rga_op_for_test(
     let orsets = Arc::new(RwLock::new(HashMap::new()));
     let metrics = metrics();
     let context = RemoteOpApplyContext {
+        remote_events: Default::default(),
         storage_executor: crate::peer_io::StorageExecutor::Blocking,
         counters: &counters,
         pncounters: &pncounters,

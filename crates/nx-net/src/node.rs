@@ -79,8 +79,10 @@ impl ConnectionGeneration {
     }
 }
 
-/// One encoded History frame tied to its writer generation, ready for rate admission.
-pub struct PreparedHistory {
+pub type PreparedHistory = PreparedFrame;
+
+/// Encoded bytes bound to the peer and connection generation used for negotiation.
+pub struct PreparedFrame {
     owner: Weak<StdMutex<TaskRegistry>>,
     addr: String,
     peer_id: NodeId,
@@ -88,7 +90,16 @@ pub struct PreparedHistory {
     generation: ConnectionGeneration,
     bytes: Vec<u8>,
 }
-impl PreparedHistory {
+impl PreparedFrame {
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn hold_writer_for_test(&self) -> impl Drop + use<> {
+        self.writer
+            .upgrade()
+            .expect("test connection active")
+            .lock_owned()
+            .await
+    }
     pub fn encoded_len(&self) -> usize {
         self.bytes.len()
     }
@@ -221,7 +232,10 @@ struct NodeLimits {
     serialization_format: SerializationFormat,
 }
 
+type GuestMessageSink = Arc<dyn Fn(&str, Vec<u8>) + Send + Sync>;
+
 struct IncomingContext {
+    guest_sink: Option<GuestMessageSink>,
     tls: Option<TlsConfig>,
     our_node_id: NodeId,
     peers: Arc<RwLock<HashMap<String, PeerConnection>>>,
@@ -236,6 +250,7 @@ struct IncomingContext {
 }
 
 struct ReadLoopContext {
+    guest_sink: Option<GuestMessageSink>,
     peer_node_id: NodeId,
     addr: String,
     event_tx: mpsc::Sender<NodeEvent>,
@@ -458,6 +473,7 @@ impl Drop for ConnectionAttemptGuard {
 
 /// node
 pub struct Node {
+    guest_sink: Option<GuestMessageSink>,
     config: NodeConfig,
     peers: Arc<RwLock<HashMap<String, PeerConnection>>>,
     event_tx: mpsc::Sender<NodeEvent>,
@@ -477,6 +493,10 @@ pub struct Node {
 }
 
 impl Node {
+    /// Install a nonblocking admission callback before opening data connections.
+    pub fn set_guest_message_sink(&mut self, sink: impl Fn(&str, Vec<u8>) + Send + Sync + 'static) {
+        self.guest_sink = Some(Arc::new(sink));
+    }
     /// Create a node using the legacy infallible constructor.
     pub fn new(config: NodeConfig) -> Self {
         let event_channel_capacity = config.event_channel_capacity.max(1);
@@ -490,6 +510,7 @@ impl Node {
             peers: Arc::new(RwLock::new(HashMap::new())),
             event_tx,
             event_rx: Some(event_rx),
+            guest_sink: None,
             priority_event_tx: None,
             priority_event_rx: None,
             shutdown_tx,
@@ -708,6 +729,7 @@ impl Node {
         let event_tx = self.event_tx.clone();
         let priority_event_tx = self.priority_event_tx.clone();
         let tls = self.config.tls.clone();
+        let guest_sink = self.guest_sink.clone();
         let connection_slots = Arc::clone(&self.connection_slots);
         let handshake_slots = Arc::clone(&self.handshake_slots);
         let control = Arc::clone(&self.control);
@@ -749,6 +771,7 @@ impl Node {
                                 let node_id = node_id.clone();
                                 let event_tx = event_tx.clone();
                                 let priority_event_tx = priority_event_tx.clone();
+                                let guest_sink = guest_sink.clone();
                                 let tls = tls.clone();
                                 let limits = limits;
                                 let shutdown_rx = shutdown_tx.subscribe();
@@ -758,6 +781,7 @@ impl Node {
 
                                 let admitted = spawn_task(&tasks, async move {
                                     let context = IncomingContext {
+                                        guest_sink,
                                         tls,
                                         our_node_id: node_id,
                                         peers,
@@ -925,6 +949,7 @@ impl Node {
         let event_tx = self.event_tx.clone();
         let priority_event_tx = self.priority_event_tx.clone();
         let addr_owned = addr.to_string();
+        let guest_sink = self.guest_sink.clone();
         let max_message_size = self.config.max_message_size;
         let socket_timeout = self.config.socket_timeout;
         let shutdown_rx = self.shutdown_tx.subscribe();
@@ -956,6 +981,7 @@ impl Node {
                 reader,
                 ReadLoopContext {
                     peer_node_id: peer_node_id.clone(),
+                    guest_sink,
                     addr: addr_owned.clone(),
                     event_tx: event_tx.clone(),
                     priority_event_tx,
@@ -1049,33 +1075,69 @@ impl Node {
         addr: &str,
         message: nx_sync::HistoryMessage,
     ) -> NetResult<PreparedHistory> {
-        let (writer, serialization_format, generation, peer_id) = {
+        self.prepare_frame(Some(addr), None, |format| {
+            crate::message::encode_history_frame(message, format)
+        })
+        .await
+    }
+
+    pub async fn prepare_guest_message(
+        &self,
+        id: &NodeId,
+        topic: String,
+        payload: Vec<u8>,
+    ) -> NetResult<PreparedFrame> {
+        crate::message::validate_guest_message(&topic, &payload)?;
+        self.prepare_frame(None, Some(id), |format| {
+            WireMessage {
+                kind: WireMessageKind::GuestMessage { topic, payload },
+            }
+            .to_bytes_with_format(format)
+        })
+        .await
+    }
+
+    async fn prepare_frame(
+        &self,
+        addr: Option<&str>,
+        id: Option<&NodeId>,
+        encode: impl FnOnce(SerializationFormat) -> NetResult<Vec<u8>>,
+    ) -> NetResult<PreparedFrame> {
+        let (addr, writer, serialization_format, generation, peer_id) = {
             let peers = self.peers.read().await;
-            let peer = peers
-                .get(addr)
-                .filter(|peer| peer.state == PeerState::Connected)
-                .ok_or_else(|| NetError::PeerDisconnected(addr.into()))?;
+            let entry = if let Some(addr) = addr {
+                peers
+                    .get_key_value(addr)
+                    .filter(|(_, peer)| peer.state == PeerState::Connected)
+            } else {
+                peers.iter().find(|(_, peer)| {
+                    peer.state == PeerState::Connected && peer.info.node_id.as_ref() == id
+                })
+            };
+            let (addr, peer) =
+                entry.ok_or_else(|| NetError::PeerDisconnected("no active connection".into()))?;
             let writer = peer
                 .writer
                 .as_ref()
-                .ok_or_else(|| NetError::PeerDisconnected(addr.into()))?;
+                .ok_or_else(|| NetError::PeerDisconnected(addr.clone()))?;
             let peer_id = peer
                 .info
                 .node_id
                 .clone()
-                .ok_or_else(|| NetError::PeerDisconnected(addr.into()))?;
+                .ok_or_else(|| NetError::PeerDisconnected(addr.clone()))?;
             (
+                addr.clone(),
                 Arc::downgrade(writer),
                 peer.serialization_format,
                 ConnectionGeneration(Arc::clone(&peer.instance)),
                 peer_id,
             )
         };
-        let bytes = crate::message::encode_history_frame(message, serialization_format)?;
+        let bytes = encode(serialization_format)?;
         validate_payload_len(bytes.len().saturating_sub(4), self.config.max_message_size)?;
         Ok(PreparedHistory {
             owner: Arc::downgrade(&self.tasks),
-            addr: addr.into(),
+            addr,
             peer_id,
             writer,
             generation,
@@ -1088,6 +1150,28 @@ impl Node {
     pub async fn send_prepared_history(&self, prepared: PreparedHistory) -> NetResult<Duration> {
         self.send_prepared_history_with_timeout(prepared, self.config.socket_timeout)
             .await
+    }
+
+    pub async fn send_prepared_frame(&self, prepared: PreparedFrame) -> NetResult<Duration> {
+        struct CloseOnCancel(Option<ConnectionGeneration>);
+        impl Drop for CloseOnCancel {
+            fn drop(&mut self) {
+                if let Some(generation) = self.0.take() {
+                    generation.0.closed_tx.send_replace(true);
+                }
+            }
+        }
+        if !Weak::ptr_eq(&prepared.owner, &Arc::downgrade(&self.tasks)) {
+            return Err(NetError::InvalidMessage(
+                "prepared frame belongs to another node".into(),
+            ));
+        }
+        let mut guard = CloseOnCancel(Some(prepared.generation()));
+        let result = self
+            .send_prepared_history_with_timeout(prepared, self.config.socket_timeout)
+            .await;
+        guard.0 = None;
+        result
     }
 
     /// Bound writer acquisition and frame transmission together. A timeout may
@@ -1523,6 +1607,7 @@ async fn handle_incoming(
     context: IncomingContext,
 ) -> NetResult<()> {
     let IncomingContext {
+        guest_sink,
         tls,
         our_node_id,
         peers,
@@ -1905,6 +1990,7 @@ async fn handle_incoming(
         ReadLoopContext {
             peer_node_id: peer_node_id.clone(),
             addr: addr.clone(),
+            guest_sink,
             event_tx: event_tx.clone(),
             priority_event_tx,
             writer,
@@ -2286,6 +2372,7 @@ async fn read_messages(
     context: ReadLoopContext,
 ) -> NetResult<()> {
     let ReadLoopContext {
+        guest_sink,
         peer_node_id,
         addr,
         event_tx,
@@ -2325,6 +2412,15 @@ async fn read_messages(
         };
 
         let msg = match msg {
+            WireMessage {
+                kind: WireMessageKind::GuestMessage { topic, payload },
+            } => {
+                crate::message::validate_guest_message(&topic, &payload)?;
+                if let Some(sink) = &guest_sink {
+                    sink(&topic, payload);
+                }
+                continue;
+            }
             WireMessage {
                 kind: WireMessageKind::History { message },
             } => {
@@ -2879,6 +2975,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_guest_write_closes_only_its_generation() {
+        let client = Node::new(NodeConfig::new(NodeId::new("client"), "127.0.0.1:0"));
+        let id = NodeId::new("server");
+        let server = Node::new(NodeConfig::new(id.clone(), "127.0.0.1:0"));
+        let addr = server.start_listener().await.unwrap().to_string();
+        client.connect_to_peer(&addr).await.unwrap();
+        let writer = client.peers.read().await[&addr].writer.clone().unwrap();
+        let held = writer.lock().await;
+        let frame = client
+            .prepare_guest_message(&id, "topic".into(), vec![1])
+            .await
+            .unwrap();
+        let generation = frame.generation();
+        let mut send = tokio_test::task::spawn(client.send_prepared_frame(frame));
+        assert!(send.poll().is_pending());
+        assert!(!generation.is_closed());
+        drop(send);
+        assert!(generation.is_closed());
+        drop(held);
+        client.shutdown().await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn control_rpc_meets_local_budget_while_maximum_data_frame_is_blocked() {
         use rustls::pki_types::{CertificateDer, pem::PemObject};
         let pki = TestPki::generate().unwrap();
@@ -3312,6 +3432,7 @@ mod tests {
                 reader,
                 ReadLoopContext {
                     peer_node_id: NodeId::new("peer"),
+                    guest_sink: None,
                     addr: "peer".into(),
                     event_tx,
                     priority_event_tx: None,
@@ -3408,6 +3529,7 @@ mod tests {
             send_finished,
             context: ReadLoopContext {
                 peer_node_id: NodeId::new("control-experiment-peer"),
+                guest_sink: None,
                 addr: "control-experiment-peer".into(),
                 event_tx,
                 priority_event_tx: None,

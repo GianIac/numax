@@ -228,24 +228,27 @@ remains tracked under `v0.1.11`.
 
 **Goal**: modules become **long-running and reactive**.
 
+**Technical reference**:
+- [x] [Event Model](../design/event-model/) — implemented lifecycle and event delivery in Numax 0.1.7
+
 **Design doc**:
 - [x] `docs/design/event-model.md` as RFC
 
 **Module lifecycle**:
-- [ ] Long-running module with event loop
-- [ ] `init()` called at startup
-- [ ] `shutdown()` called on graceful shutdown
-- [ ] Backward-compatible `run()` one-shot mode (so existing examples don't break)
+- [x] Long-running module with event loop (`nx run --reactive`)
+- [x] `init()` called at startup
+- [x] `shutdown()` called on graceful shutdown
+- [x] Backward-compatible `run()` one-shot mode (so existing examples don't break)
 
 **Registerable callbacks**:
-- [ ] `on_remote_op(key, op_kind)` - CRDT op applied by a peer
-- [ ] `on_tick(ms)` - periodic timer
-- [ ] `on_peer_connected(node_id)` / `on_peer_disconnected(node_id)`
-- [ ] `on_message(topic, payload)` - explicit intra-cluster messages
+- [x] `on_remote_op(key, op_kind)` - new remote CRDT operation accepted locally for the subscribed key
+- [x] `on_tick(ms)` - periodic timer
+- [x] `on_peer_connected(node_id)` / `on_peer_disconnected(node_id)` - active data transports
+- [x] `on_message(topic, payload)` - explicit direct messages over protocol 10
 
 **Guest SDK**:
-- [ ] Macro `nx_sdk::on_remote_op!` for ergonomic registration
-- [ ] Example `examples/reactive_dashboard/` - module that updates in real time
+- [x] Macro `nx_sdk::on_remote_op!` for exact-key registration
+- [x] Example `examples/reactive_dashboard/` - warehouse guest reacts to stock updates from two shops after remote apply
 
 **Closing criterion**:
 > A reactive module receives an op from a peer, runs custom logic (e.g. sends a notification), and the example is documented step-by-step.

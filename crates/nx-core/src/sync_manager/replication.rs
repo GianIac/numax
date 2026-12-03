@@ -2130,7 +2130,48 @@ async fn finish_history_event(
         .await;
 }
 
+fn update_active_transport(
+    active: &mut std::collections::HashMap<String, nx_net::PeerConnectionInfo>,
+    addr: &str,
+    node_id: &nx_sync::NodeId,
+    connection: Option<nx_net::PeerConnectionInfo>,
+    mut emit: impl FnMut(&str, bool),
+) {
+    if let Some(connection) = connection {
+        let first = !active
+            .values()
+            .any(|entry| &entry.identity.node_id == node_id);
+        if let Some(old) = active.insert(addr.to_owned(), connection)
+            && old.identity.node_id != *node_id
+            && !active
+                .values()
+                .any(|entry| entry.identity.node_id == old.identity.node_id)
+        {
+            emit(old.identity.node_id.as_str(), false);
+        }
+        if first {
+            emit(node_id.as_str(), true);
+        }
+    } else if active
+        .get(addr)
+        .is_some_and(|entry| &entry.identity.node_id == node_id)
+    {
+        active.remove(addr);
+        if !active
+            .values()
+            .any(|entry| &entry.identity.node_id == node_id)
+        {
+            emit(node_id.as_str(), false);
+        }
+    }
+}
+
 pub(super) async fn handle_node_event(event: NodeEvent, context: &NodeEventContext) {
+    let notify_peer = |id: &str, connected| {
+        context
+            .metrics
+            .record_remote_event_drops(context.remote_events.peer(id, connected).into())
+    };
     match event {
         NodeEvent::HistoryReceived {
             from,
@@ -2162,11 +2203,14 @@ pub(super) async fn handle_node_event(event: NodeEvent, context: &NodeEventConte
             mark_known_peer_success(&context.peer_health, &addr).await;
             if let Some(connection) = context.node.connection_info(&addr).await {
                 if connection.identity.node_id == node_id {
-                    context
-                        .active_connections
-                        .write()
-                        .await
-                        .insert(addr.clone(), connection);
+                    let mut active = context.active_connections.write().await;
+                    update_active_transport(
+                        &mut active,
+                        &addr,
+                        &node_id,
+                        Some(connection),
+                        notify_peer,
+                    );
                 } else {
                     warn!(peer = %node_id, addr = %addr, "ignored inconsistent connection identity");
                 }
@@ -2202,6 +2246,9 @@ pub(super) async fn handle_node_event(event: NodeEvent, context: &NodeEventConte
             addr,
             peers_connected,
         } => {
+            if context.node.connection_info(&addr).await.is_some() {
+                return;
+            }
             context.history_cursors.write().await.remove(&addr);
             context.history_requests.write().await.remove(&addr);
             mark_known_peer_failure(
@@ -2210,7 +2257,9 @@ pub(super) async fn handle_node_event(event: NodeEvent, context: &NodeEventConte
                 context.peer_dead_after_failures,
             )
             .await;
-            context.active_connections.write().await.remove(&addr);
+            let mut active = context.active_connections.write().await;
+            update_active_transport(&mut active, &addr, &node_id, None, notify_peer);
+            drop(active);
             context.metrics.record_peer_disconnect();
             context.metrics.set_peers_connected(peers_connected);
             info!(peer = %node_id, addr = %addr, "peer disconnected");
@@ -2220,6 +2269,7 @@ pub(super) async fn handle_node_event(event: NodeEvent, context: &NodeEventConte
 
 fn history_apply_context(context: &NodeEventContext) -> RemoteOpApplyContext<'_> {
     RemoteOpApplyContext {
+        remote_events: context.remote_events.clone(),
         storage_executor: context.node.storage_executor(),
         counters: &context.counters,
         pncounters: &context.pncounters,
@@ -4062,6 +4112,7 @@ mod tests {
         peer_health: Arc<RwLock<HashMap<String, PeerHealth>>>,
     ) -> NodeEventContext {
         NodeEventContext {
+            remote_events: Default::default(),
             repair_budget: Arc::new(std::sync::Mutex::new(
                 super::super::delivery::RepairBudget::new(StdInstant::now()),
             )),
@@ -5586,6 +5637,7 @@ mod tests {
     async fn successful_baseline_cancels_pending_recovery_rotation() {
         let (rotation_tx, rotation_rx) = watch::channel(RecoveryRotation::default());
         let mut context = baseline_test_context();
+        let mut notifications = context.remote_events.subscribe("visits".into());
         context.recovery_rotation = Some(rotation_tx);
         let origin = NodeId::new("origin");
         super::super::storage::record_summary(
@@ -5617,6 +5669,10 @@ mod tests {
         let rotation = rotation_rx.borrow();
         assert_eq!(rotation.generation, 2);
         assert_eq!(rotation.source_addr, None);
+        assert!(matches!(
+            notifications.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
@@ -6113,6 +6169,44 @@ mod tests {
         let health = *peer_health.read().await.get(peer).unwrap();
         assert_eq!(health.state, PeerHealthState::Suspect);
         assert_eq!(health.consecutive_failures, 1);
+    }
+
+    #[test]
+    fn peer_notifications_follow_first_last_and_ignore_stale_close() {
+        let mut active = HashMap::new();
+        let mut changes = Vec::new();
+        let mut transition = |addr: &str, id: &str, connected: bool| {
+            let id = NodeId::new(id);
+            let info = connected.then(|| nx_net::PeerConnectionInfo {
+                transport_addr: addr.into(),
+                dialed_endpoint: None,
+                direction: nx_net::ConnectionDirection::Inbound,
+                identity: nx_net::PeerIdentity {
+                    node_id: id.clone(),
+                    verification: nx_net::PeerIdentityVerification::Unverified,
+                },
+            });
+            update_active_transport(&mut active, addr, &id, info, |peer, state| {
+                changes.push((peer.to_owned(), state))
+            });
+        };
+        transition("addr1", "a", true);
+        transition("addr2", "a", true);
+        transition("addr1", "a", false);
+        transition("addr2", "b", true);
+        transition("addr2", "a", false);
+        transition("addr1", "a", true);
+        transition("addr2", "b", false);
+        assert_eq!(
+            changes,
+            [
+                ("a".into(), true),
+                ("a".into(), false),
+                ("b".into(), true),
+                ("a".into(), true),
+                ("b".into(), false)
+            ]
+        );
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@ mod membership;
 pub mod observability;
 mod peer_io;
 mod peer_metrics;
+mod remote_events;
 pub mod runtime;
 pub mod sync_config;
 pub mod sync_manager;

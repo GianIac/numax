@@ -27,6 +27,22 @@ the wire contract and future SDK bindings can stay consistent.
 
 ---
 
+## Remote Operation Callback
+
+These are optional **guest exports**, not imports from `nx`. In reactive mode
+export both or neither. One-shot execution ignores them.
+
+| Export | WASM signature | Contract |
+|---|---|---|
+| `nx_remote_op_key` | `() -> i64` | Called before `init`. Return the unsigned byte offset in the high 32 bits and the byte length in the low 32 bits. The host validates and copies the exact UTF-8 key from exported `memory` (0 to 8192 bytes, no `__nx/` prefix). No allocator or transfer of ownership. |
+| `on_remote_op` | `(i32) -> ()` | Called after `init` for the registered key. The only argument is the operation-kind ID; the guest already knows its constant key. |
+
+IDs are independent of wire discriminants: `1` GCounter increment, `2` PNCounter
+increment, `3` PNCounter decrement, `4` LWW register set, `5` LWW map set,
+`6` LWW map remove, `7` ORSet add, `8` ORSet remove, `9` RGA insert, `10` RGA delete.
+Malformed exports, descriptors, reserved keys or invalid UTF-8 fail reactive
+startup. Notifications contain no values or history and are not durable.
+
 ## ABI Conventions
 
 ### Namespace
@@ -1052,6 +1068,28 @@ pub extern "C" fn run() {
 
 ---
 
+## Reactive timer and network ABI
+
+Optional Wasm exports (raw integer types):
+
+| Export | Signature | Meaning |
+| --- | --- | --- |
+| `nx_tick_period_ms`, `on_tick` | `() -> i32`, `(i64) -> ()` | Paired. Period 10..86400000 ms; argument is elapsed monotonic ms since ready. |
+| `on_peer_connected`, `on_peer_disconnected` | `(i32) -> ()` | Independently optional. Argument is UTF-8 node ID length in bytes (up to 8192). |
+| `nx_message_topic`, `on_message` | `() -> i64`, `(i32) -> ()` | Paired. Descriptor packs pointer in upper 32 bits and length in lower 32. Host copies the exact UTF-8 topic at startup. Callback argument is payload byte length. |
+
+Import `nx.event_read(out_ptr: i32, capacity: i32) -> i32` during a peer or
+message callback to copy its bytes into guest memory. Returns byte count, `-2`
+for insufficient capacity, `-3` for inaccessible memory or no active event.
+The host retains these bytes only for that callback. The Rust SDK handler borrows
+the copied data; copy it to keep it after return.
+
+Import `nx.net_send_to(peer_ptr, peer_len, topic_ptr, topic_len, data_ptr, data_len) -> i32`
+(all `i32`) or use `nx_sdk::net::send_to`. IDs and topics are UTF-8 (1..8192
+and 1..128 bytes); payload may be empty, up to 16384 bytes. `0` means queued
+locally; `-3` invalid arguments/frame, `-5` network unavailable, `-6` peer not
+connected, `-7` outbox full. A configured frame limit may further constrain encoded size.
+
 ## Roadmap
 
 This section is only a compact API-surface tracker. The authoritative project
@@ -1072,10 +1110,10 @@ roadmap lives in [Roadmap](/numax/roadmap/).
 - Crypto: `random_bytes`, `hash_sha256`, `hash_blake3`
 - System: `env_get`, `module_id`, `abort`, `host_capabilities`, `event_emit`
 - Network introspection: `net_node_id`, `net_peers`
+- Direct messages and callbacks: `net_send_to`, `event_read`, `on_message`,
+  `on_tick`, `on_peer_connected`, `on_peer_disconnected`
 
 ### Planned
 
-- Network messaging callbacks/events: `on_peer_connect`, `on_peer_disconnect`,
-  `on_message`, `on_timer`
 - Optional HTTP/client APIs remain out of scope until a capability model is
   formalized.

@@ -10,7 +10,7 @@ independent from the Numax release version.
 
 The current value is defined in `crates/nx-net/src/message.rs`.
 
-The v0.1.6 development runtime uses **protocol 9**. The released v0.1.5 runtime
+The v0.1.7 development runtime uses **protocol 10**; v0.1.6 uses protocol 9. The released v0.1.5 runtime
 uses protocol 5. Exact version matching rejects incompatible peers before
 registration or CRDT exchange.
 
@@ -26,6 +26,15 @@ match the pending source, origin, request ID, unexpired deadline and interval.
 Retried requests use fresh IDs; late responses cannot complete a newer attempt.
 
 ## Compatibility policy
+
+### Protocol 10 direct messages
+
+`GuestMessage { topic, payload }` follows `ControlAck` in the private wire enum.
+It is a data-session frame, not a handshake, control RPC or history message.
+JSON and Bincode carry the same UTF-8 topic (1..128 bytes) and opaque payload
+(0..16384 bytes), subject also to the negotiated connection's configured frame limit.
+There is no reply. Protocols 9 and 10 cannot form a mixed cluster, even if guests
+never send messages. Update communicating nodes together; no storage migration is required.
 
 ### Protocol 9 membership control
 
@@ -155,7 +164,7 @@ does not turn into a replication connection.
 | `BootstrapHello` | `node_id`, `protocol_version`, supported/preferred formats, `cluster_id`, optional advertised endpoint and `max_results`. |
 | `BootstrapAck` | `node_id`, `protocol_version`, selected format, `cluster_id`, candidates and `candidate_ttl_ms`. |
 
-This exchange was introduced in protocol 5. Current peers send protocol 9 and
+This exchange was introduced in protocol 5. Current peers send protocol 10 and
 still require an exact version match.
 
 The seed validates the exact protocol version, negotiates JSON or Bincode,
