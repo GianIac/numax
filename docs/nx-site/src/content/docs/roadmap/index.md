@@ -226,32 +226,15 @@ remains tracked under `v0.1.11`.
 
 ## v0.1.7 - Reactive Module Model: Events ⚡
 
-**Goal**: modules become **long-running and reactive**.
+`v0.1.7` introduces long-running reactive modules that respond to events instead of relying on one-shot execution.
 
-**Technical reference**:
-- [x] [Event Model](../design/event-model/) — implemented lifecycle and event delivery in Numax 0.1.7
+The release adds `nx run --reactive`, lifecycle hooks, and callbacks for remote CRDT operations, timers, peer connections and direct messages. 
+Existing one-shot modules remain compatible.
 
-**Design doc**:
-- [x] `docs/design/event-model.md` as RFC
+The `reactive_dashboard` example shows a warehouse reacting to stock updates
+from two shops and raising an alert when stock falls below a threshold.
 
-**Module lifecycle**:
-- [x] Long-running module with event loop (`nx run --reactive`)
-- [x] `init()` called at startup
-- [x] `shutdown()` called on graceful shutdown
-- [x] Backward-compatible `run()` one-shot mode (so existing examples don't break)
-
-**Registerable callbacks**:
-- [x] `on_remote_op(key, op_kind)` - new remote CRDT operation accepted locally for the subscribed key
-- [x] `on_tick(ms)` - periodic timer
-- [x] `on_peer_connected(node_id)` / `on_peer_disconnected(node_id)` - active data transports
-- [x] `on_message(topic, payload)` - explicit direct messages over protocol 10
-
-**Guest SDK**:
-- [x] Macro `nx_sdk::on_remote_op!` for exact-key registration
-- [x] Example `examples/reactive_dashboard/` - warehouse guest reacts to stock updates from two shops after remote apply
-
-**Closing criterion**:
-> A reactive module receives an op from a peer, runs custom logic (e.g. sends a notification), and the example is documented step-by-step.
+📄 Full details in the [`v0.1.7` release notes](https://github.com/GianIac/numax/releases/tag/v0.1.7).
 
 ---
 
