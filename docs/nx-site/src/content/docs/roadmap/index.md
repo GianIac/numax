@@ -242,23 +242,50 @@ from two shops and raising an alert when stock falls below a threshold.
 
 ## v0.1.8 - Reactive Module Model: HTTP & Hot Reload 🔁
 
-**Goal**: modules can **serve HTTP** and be **reloaded without dropping peer connections**.
+**Goal**: replace the code serving a local-first web app without restarting
+the Numax node, reconnecting its peers or losing confirmed CRDT writes.
+HTTP requests may be briefly unavailable during reload.
 
-**HTTP handler**:
-- [ ] `on_request(req) -> response` as a callback
-- [ ] Explicit `network.serve` capability (deny-by-default)
-- [ ] Minimal internal routing (path → handler)
+**HTTP serving**:
+- [ ] Add an `on_request(req) -> response` callback for reactive modules.
+      The guest handles routing; the host enforces request and response size
+      limits, bounded queues and execution timeouts.
+- [ ] Require an explicit `network.serve` grant from the operator. Bind to
+      loopback by default; listening on an external interface requires opt-in.
+      Serving application traffic does not grant access to node management.
 
 **Hot reload**:
-- [ ] `nx reload <module>` - replaces the module without closing peer connections
-- [ ] CRDT state preserved during reload
-- [ ] Test: reload under load, zero ops lost
+- [ ] Add `nx reload` for one running reactive guest on a local node.
+      The command identifies the target node and replacement WASM artifact
+      explicitly. Only the operator can trigger it.
+- [ ] Validate the replacement before switching traffic. If compilation or
+      export validation fails, report the error and keep the old guest serving.
+      Before implementation, document what happens if the new guest's `init()`
+      fails, including the fate of any writes it has already made.
+- [ ] Keep the node, datastore and peer transports running. A successful reload
+      serves the new guest at the same address. CRDT state survives; guest
+      memory and globals do not. Event notifications remain best-effort.
+- [ ] Dispatch each admitted HTTP request to at most one guest instance.
+      Give in-flight requests a bounded time to finish and never replay them
+      automatically. During the switch, new requests may receive `503` before
+      guest execution.
 
-**Killer demo**:
-- [ ] `examples/collaborative_todo/` - local-first multi-device todo list, web UI served by the module, real-time CRDT sync. **Filmable for the launch.**
+**Demo**:
+- [ ] Document `examples/collaborative_todo/` on three nodes. Create a todo
+      through the web UI, see it appear on the other devices, then reload one
+      node with a visibly different UI build. The same URL must serve the new
+      build and still show the existing todos.
 
-**Closing criterion**:
-> The "collaborative todo list" demo runs on 3 devices, the user edits a todo, the other devices see it in < 500ms. Hot reload in production with no state loss.
+**Release criteria**:
+- [ ] During concurrent edits on a healthy three-node cluster, reload one guest.
+      Verify that the reload caused no peer disconnect or new handshake, and
+      that every node contains all confirmed todo creations after convergence.
+- [ ] Attempt to reload an invalid artifact: the command fails and the old build
+      still answers. Then load a valid artifact: the new build answers at the
+      same address. Verify that a request spanning the switch is not run twice.
+- [ ] For the demo, measure edit-to-visible latency on the other two devices,
+      including UI refresh time. Target p95 below 500 ms on a documented LAN
+      and workload; this is a demo target, not a guarantee for arbitrary networks.
 
 ---
 
@@ -551,4 +578,4 @@ time = true
 
 ---
 
-*Last revision*: `2026-07-22`
+*Last revision*: `2026-12-10`
