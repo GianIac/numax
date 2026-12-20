@@ -3,10 +3,14 @@ title: HTTP serving for reactive modules
 description: Request routing, the Wasm callback ABI, resource limits and failure semantics for application HTTP traffic.
 ---
 
-**Status: design draft for v0.1.8.** A reactive guest handles an HTTP request with `on_request(req) -> response`.
-The guest chooses the route, reads or changes application state and returns one response. 
-
+**Status: v0.1.8 development.**
 ## Serving an application
+
+`Runtime::start_http_guest` validates the module and returns a dispatcher after
+`init()`. `nx_api::application::Application` handles an already accepted TCP
+connection. Neither API binds an address. The loopback tests supply the listener.
+Use one shared adapter per listener. The following requirements apply to
+operator-controlled serving, not to the low-level connection adapter.
 
 Serving requires an explicit `network.serve` grant from the operator and a
 reactive guest with a valid `on_request` export. The default bind address is
@@ -25,9 +29,10 @@ instance. A running listener without a ready guest returns `503`.
 
 ## Request and response
 
-The initial profile is HTTP/1.1 with buffered bodies. It excludes tunnels,
-protocol upgrades, trailers and streaming responses. The host rejects
-unsupported forms before dispatch. It never interprets guest bytes as a raw
+The initial profile is HTTP/1.1 with buffered bodies and one request per
+connection (`Connection: close`). It excludes tunnels, `Expect`, protocol upgrades, trailers and streaming responses. 
+The host rejects unsupported forms before dispatch. 
+It never interprets guest bytes as a raw
 HTTP status line or a complete HTTP message.
 
 | Request field | Contract |
@@ -134,10 +139,11 @@ header budget sums `name length + value length + 4` per field, including
 repeated fields. Count incoming fields before filtering. The parser also
 needs a bounded raw head buffer, independent of the decoded field budget.
 
-| Resource | Proposed limit |
+| Resource | Limit |
 | --- | ---: |
 | Method / request target | 32 bytes / 8 KiB |
 | Header fields / header bytes, each direction | 100 / 16 KiB |
+| Raw request head / chunk size line | 32 KiB / 1 KiB |
 | Request body / response body | 1 MiB / 4 MiB |
 | Open application connections | 128 |
 | Waiting requests, including body reads | 64 |
@@ -166,10 +172,13 @@ needs a bounded raw head buffer, independent of the decoded field budget.
    failed. Bound response transmission by the remaining deadline; close the
    connection if a response has already started and cannot finish in time.
 
-The HTTP payload budget does not replace Wasm memory limits or connection
-limits. Reserve capacity for a response before dispatch so a full queue
-cannot consume all reply space. Exhaustion rejects work rather than waiting
-for an unbounded allocation.
+The 32 MiB payload pool reserves space for two maximum encoded responses.
+Before entering Wasm the worker reserves one maximum reply, then releases
+unused body capacity on return. Slow writers retain their reservation until
+the reply drops. Request buffer growth reserves the new capacity before
+releasing the old one. Parser buffers, connection overhead and Wasm linear
+memory are separate from this pool. The connection cap closes excess sockets
+before parsing. Idle connections have five seconds to send the first byte.
 
 ## Failure semantics
 
@@ -195,6 +204,8 @@ On failure of the instance, close admission and fail pending requests with
 `503`. Do not restart the guest, roll back writes or stop replication. On
 graceful stop, bound the active call by the remaining shutdown budget and
 retain the existing rules for `shutdown()` and final flush.
+
+### Requirements for future reload
 
 During replacement, an admitted request belongs to at most one guest. Close
 admission before switching, reject new work with `503` and never transfer

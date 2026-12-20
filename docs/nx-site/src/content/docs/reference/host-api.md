@@ -1090,6 +1090,10 @@ and 1..128 bytes); payload may be empty, up to 16384 bytes. `0` means queued
 locally; `-3` invalid arguments/frame, `-5` network unavailable, `-6` peer not
 connected, `-7` outbox full. A configured frame limit may further constrain encoded size.
 
+## Reactive HTTP ABI
+
+TODO
+
 ## Roadmap
 
 This section is only a compact API-surface tracker. The authoritative project

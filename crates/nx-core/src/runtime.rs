@@ -19,6 +19,7 @@ use crate::observability::{
 use crate::sync_config::SyncConfig;
 use crate::sync_manager::{SyncHandle, SyncManager};
 
+pub mod http;
 mod lifecycle;
 
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -106,6 +107,7 @@ impl Default for RuntimeConfig {
 
 /// Host status associated with the Store.
 pub struct HostState {
+    pub(crate) http_response: http::Submission,
     pub(crate) callback_bytes: Option<Vec<u8>>,
     pub wasi: Option<p1::WasiP1Ctx>,
     pub store: Arc<NxStore>,
@@ -180,6 +182,7 @@ impl Runtime {
 
         // host_net (namespace "nx", func "net_node_id", "net_peers")
         host_api::net::add_to_linker(&mut linker)?;
+        http::register(&mut linker)?;
 
         // host_crdt (namespace "nx", func "crdt_gcounter_inc", "crdt_gcounter_value")
         host_api::crdt::add_to_linker(&mut linker)?;
@@ -521,6 +524,7 @@ impl RuntimeExecutor {
             HostState {
                 wasi: Some(wasi),
                 callback_bytes: None,
+                http_response: Default::default(),
                 store: store_db,
                 sync_handle: self.sync_handle.clone(),
                 module_id,
@@ -530,6 +534,7 @@ impl RuntimeExecutor {
             HostState {
                 wasi: None,
                 callback_bytes: None,
+                http_response: Default::default(),
                 store: store_db,
                 sync_handle: self.sync_handle.clone(),
                 module_id,

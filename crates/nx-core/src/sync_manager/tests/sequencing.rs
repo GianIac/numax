@@ -306,6 +306,7 @@ async fn transport_host_api_preserves_internal_error_code_and_rejects_before_acc
         &engine,
         crate::runtime::HostState {
             callback_bytes: None,
+            http_response: Default::default(),
             wasi: None,
             store: Arc::clone(&store),
             sync_handle: Some(manager.handle()),

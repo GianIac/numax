@@ -247,7 +247,7 @@ the Numax node, reconnecting its peers or losing confirmed CRDT writes.
 HTTP requests may be briefly unavailable during reload.
 
 **HTTP serving**:
-- [ ] Add an `on_request(req) -> response` callback for reactive modules.
+- [x] Add an `on_request(req) -> response` callback for reactive modules.
       The guest handles routing; the host enforces request and response size
       limits, bounded queues and execution timeouts.
 - [ ] Require an explicit `network.serve` grant from the operator. Bind to

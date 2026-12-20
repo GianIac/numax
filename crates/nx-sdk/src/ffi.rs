@@ -1,6 +1,7 @@
 #[link(wasm_import_module = "nx")]
 unsafe extern "C" {
     pub fn event_read(ptr: u32, capacity: u32) -> i32;
+    pub fn http_respond(ptr: u32, len: u32) -> i32;
     pub fn net_send_to(
         peer: u32,
         peer_len: u32,

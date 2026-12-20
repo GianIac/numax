@@ -1,4 +1,4 @@
-use super::HostState;
+use super::{HostState, http};
 use super::{Runtime, ShutdownSignal, wait_for_shutdown_signal};
 use crate::remote_events::RemoteEvents;
 use anyhow::{Context, Result, ensure};
@@ -15,6 +15,7 @@ mod timer;
 use timer::GuestTimer;
 
 enum GuestCall {
+    Http(TypedFunc<u32, ()>, http::Job),
     Network(&'static str, TypedFunc<u32, ()>, Vec<u8>),
     Remote(TypedFunc<u32, ()>, u32),
     Tick(TypedFunc<u64, ()>, u64),
@@ -23,14 +24,16 @@ enum GuestCall {
 impl GuestCall {
     fn name(&self) -> &'static str {
         match self {
+            Self::Http(..) => "on_request",
             Self::Remote(..) => "on_remote_op",
             Self::Tick(..) => "on_tick",
             Self::Network(name, ..) => name,
         }
     }
 
-    async fn invoke(self, store: &mut Store<HostState>) -> wasmtime::Result<()> {
+    async fn invoke(self, store: &mut Store<HostState>) -> anyhow::Result<()> {
         match self {
+            Self::Http(function, job) => return job.invoke(function, store).await,
             Self::Network(_, function, bytes) => {
                 let len = bytes.len() as u32;
                 store.data_mut().callback_bytes = Some(bytes);
@@ -41,6 +44,7 @@ impl GuestCall {
             Self::Remote(function, kind) => function.call_async(store, kind).await,
             Self::Tick(function, elapsed) => function.call_async(store, elapsed).await,
         }
+        .map_err(|error| anyhow::anyhow!("{error}"))
     }
 }
 
@@ -95,6 +99,7 @@ impl RemoteCallback {
 }
 
 pub(super) struct ReactiveModule {
+    http: Option<http::Dispatcher>,
     stop: Option<oneshot::Sender<()>>,
     worker: JoinHandle<Result<()>>,
     module_id: String,
@@ -126,6 +131,14 @@ impl Drop for ReactiveModule {
 }
 
 impl Runtime {
+    pub async fn start_http_guest(&mut self, bytes: &[u8]) -> Result<http::Dispatcher> {
+        self.start_guest(bytes, STARTUP_TIMEOUT, true).await?;
+        self.reactive
+            .as_ref()
+            .and_then(|module| module.http.clone())
+            .context("missing on_request")
+    }
+
     /// Run the configured reactive module until a process signal, then let
     /// runtime shutdown finalize its guest before stopping the node services.
     pub async fn run_reactive(&mut self, bytes: &[u8]) -> Result<()> {
@@ -149,6 +162,10 @@ impl Runtime {
     }
 
     async fn start_reactive(&mut self, bytes: &[u8], budget: Duration) -> Result<()> {
+        self.start_guest(bytes, budget, false).await
+    }
+
+    async fn start_guest(&mut self, bytes: &[u8], budget: Duration, serving: bool) -> Result<()> {
         ensure!(self.reactive.is_none(), "reactive module already active");
         let module_id = self.config.module_id.clone();
         let startup = async {
@@ -179,12 +196,25 @@ impl Runtime {
             let callback = RemoteCallback::resolve(&instance, &mut store).await?;
             let timer = GuestTimer::resolve(&instance, &mut store).await?;
             let network = network::Callbacks::resolve(&instance, &mut store).await?;
+            let request = if serving || instance.get_export(&mut store, "on_request").is_some() {
+                instance
+                    .get_memory(&mut store, "memory")
+                    .context("missing HTTP memory")?;
+                let function = instance
+                    .get_typed_func::<u32, ()>(&mut store, "on_request")
+                    .map_err(|error| {
+                        anyhow::anyhow!("expected on_request: (i32) -> (): {error}")
+                    })?;
+                serving.then_some(function)
+            } else {
+                None
+            };
             init.call_async(&mut store, ())
                 .await
                 .map_err(|error| anyhow::anyhow!("init failed: {error}"))?;
-            Ok::<_, anyhow::Error>((store, shutdown, callback, timer, network))
+            Ok::<_, anyhow::Error>((store, shutdown, callback, timer, network, request))
         };
-        let (mut store, shutdown, callback, timer, network) = timeout(budget, startup)
+        let (mut store, shutdown, callback, timer, network, request) = timeout(budget, startup)
             .await
             .with_context(|| format!("module {module_id}: initialization timed out"))?
             .with_context(|| format!("module {module_id}: reactive startup failed"))?;
@@ -200,8 +230,11 @@ impl Runtime {
         let mut network_receiver = events.subscribe_network(network.filter.clone());
         let mut timer = timer.map(GuestTimer::start);
         let guest_id = module_id.clone();
+        let (http, mut requests) = http::Dispatcher::channel();
+        let http = request.as_ref().map(|_| http);
         let worker = tokio::spawn(async move {
             let mut subscription = subscription;
+            let mut prefer_http = false;
             let graceful = loop {
                 let event = async {
                     tokio::select! {
@@ -214,13 +247,29 @@ impl Runtime {
                         else => std::future::pending().await,
                     }
                 };
+                let next = async {
+                    let receive = async {
+                        let function = request.as_ref()?;
+                        Some(GuestCall::Http(function.clone(), requests.recv().await?))
+                    };
+                    if prefer_http {
+                        tokio::select! { biased; call = receive, if request.is_some() => call, call = event => call }
+                    } else {
+                        tokio::select! { biased; call = event => call, call = receive, if request.is_some() => call }
+                    }
+                };
                 let call = tokio::select! {
                     biased;
                     stop = &mut stopped => break stop.is_ok(),
-                    call = event => match call { Some(call) => call, None => break stopped.await.is_ok() },
+                    call = next => match call { Some(call) => call, None => break stopped.await.is_ok() },
                 };
                 let name = call.name();
-                let result = timeout(CALLBACK_TIMEOUT, call.invoke(&mut store)).await;
+                prefer_http = !matches!(call, GuestCall::Http(..));
+                let result = if prefer_http {
+                    timeout(CALLBACK_TIMEOUT, call.invoke(&mut store)).await
+                } else {
+                    Ok(call.invoke(&mut store).await)
+                };
                 let error = match result {
                     Ok(Ok(())) => continue,
                     Ok(Err(error)) => anyhow::anyhow!("module {guest_id}: {name} failed: {error}"),
@@ -230,6 +279,7 @@ impl Runtime {
                 tracing::error!(module_id = %guest_id, callback = name, %error, "reactive module stopped");
                 return Err(error);
             };
+            drop(requests);
             if graceful {
                 shutdown.call_async(&mut store, ()).await.map_err(|error| {
                     anyhow::anyhow!("module {guest_id}: shutdown failed: {error}")
@@ -239,6 +289,7 @@ impl Runtime {
         });
         tracing::info!(%module_id, "reactive module ready");
         self.reactive = Some(ReactiveModule {
+            http,
             stop: Some(stop),
             worker,
             module_id,
@@ -273,6 +324,106 @@ mod tests {
         })
         .unwrap();
         (directory, runtime)
+    }
+
+    #[tokio::test]
+    async fn http_events_progress_and_cancelled_jobs_do_not_execute() {
+        let (_directory, mut runtime) = runtime();
+        let guest = br#"(module
+            (import "nx" "http_respond" (func $reply (param i32 i32) (result i32)))
+            (memory (export "memory") 1) (data (i32.const 0) "k")
+            (data (i32.const 16) "\01\c8\00\00\00\02\00\00\00\00\00")
+            (func (export "nx_remote_op_key") (result i64) i64.const 1)
+            (func (export "init")) (func (export "shutdown"))
+            (func (export "on_remote_op") (param i32)
+                (i32.store8 (i32.const 25) (i32.add (i32.load8_u (i32.const 25)) (i32.const 1))))
+            (func (export "on_request") (param i32)
+                (i32.store8 (i32.const 26) (i32.add (i32.load8_u (i32.const 26)) (i32.const 1)))
+                (drop (call $reply (i32.const 16) (i32.const 11)))))"#;
+        let dispatch = runtime.start_http_guest(guest).await.unwrap();
+        let events = runtime.reactive.as_ref().unwrap().events.clone();
+        let subscription = events.current().unwrap();
+        for _ in 0..3 {
+            assert!(!subscription.enqueue(1));
+        }
+        let now = tokio::time::Instant::now();
+        let admit = |deadline| dispatch.admit("GET", "/", &[], deadline);
+        let mut queued = Vec::new();
+        for index in 0..http::QUEUE {
+            let request = admit(if index == 0 {
+                now
+            } else {
+                now + STARTUP_TIMEOUT
+            })
+            .unwrap();
+            let mut pending = Box::pin(request.dispatch());
+            let result = pending
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+            if index >= 2 {
+                assert!(result.is_pending());
+                queued.push(pending);
+            }
+        }
+        assert!(matches!(admit(now), Err(503)));
+        for (index, pending) in queued.into_iter().enumerate() {
+            let body = pending.await.unwrap().response.body;
+            assert_eq!(body[1] as usize, index + 1);
+            assert!(body[0] as usize >= (index + 1).min(3));
+        }
+        assert!(admit(now + STARTUP_TIMEOUT).is_ok());
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_invalid_export_fails_before_init() {
+        let (_directory, mut runtime) = runtime();
+        let guest = br#"(module (memory (export "memory") 1) (func (export "init") unreachable)
+            (func (export "shutdown")) (func (export "on_request")))"#;
+        let error = runtime.start_http_guest(guest).await.err().unwrap();
+        assert!(format!("{error:#}").contains("expected on_request"));
+        assert!(runtime.reactive.is_none());
+    }
+
+    #[tokio::test]
+    async fn http_submission_is_scoped_and_traps_discard_it() {
+        for (body, expected) in [
+            ("", 502),
+            ("(drop (call $reply (i32.const -1) (i32.const 9)))", 502),
+            ("call $ok call $ok", 502),
+            ("call $ok unreachable", 500),
+            ("call $ok (loop br 0)", 504),
+        ] {
+            let (_directory, mut runtime) = runtime();
+            let guest = format!(
+                r#"(module
+                (import "nx" "http_respond" (func $reply (param i32 i32) (result i32)))
+                (memory (export "memory") 1) (data (i32.const 0) "\01\c8\00\00\00\00\00\00\00")
+                (func $ok (drop (call $reply (i32.const 0) (i32.const 9))))
+                (func (export "init") (if (i32.ne (call $reply (i32.const 0) (i32.const 9)) (i32.const -3)) (then unreachable)))
+                (func (export "shutdown")) (func (export "on_request") (param i32) {body}))"#
+            );
+            let dispatch = runtime.start_http_guest(guest.as_bytes()).await.unwrap();
+            let admit = || {
+                dispatch
+                    .admit(
+                        "GET",
+                        "/",
+                        &[],
+                        tokio::time::Instant::now() + STARTUP_TIMEOUT,
+                    )
+                    .unwrap()
+                    .dispatch()
+            };
+            let (first, second) = tokio::join!(admit(), admit());
+            assert_eq!(first.err(), Some(expected));
+            assert_eq!(second.err(), Some(if expected == 502 { 502 } else { 503 }));
+            runtime
+                .run_module(br#"(module (func (export "run")))"#)
+                .await
+                .unwrap();
+            assert_eq!(runtime.shutdown().await.is_err(), expected != 502);
+        }
     }
 
     #[tokio::test]
