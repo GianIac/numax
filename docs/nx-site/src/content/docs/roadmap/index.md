@@ -49,8 +49,8 @@ Unlike `v0.1.0` (declared for non-critical workloads), `v0.2.0` must guarantee:
 | [`v0.1.3`](#roadmap-v013) | Supply Chain & Fuzzing | released |
 | [`v0.1.4`](#roadmap-v014) | Management API | released |
 | [`v0.1.5`](#roadmap-v015) | Peer Discovery - Foundations | released |
-| [`v0.1.6`](#roadmap-v016) | Peer Discovery - SWIM & Gossip K-fanout | current |
-| [`v0.1.7`](#roadmap-v017) | Reactive Module Model - Events | planned |
+| [`v0.1.6`](#roadmap-v016) | Peer Discovery - SWIM & Gossip K-fanout | released |
+| [`v0.1.7`](#roadmap-v017) | Reactive Module Model - Events | current |
 | [`v0.1.8`](#roadmap-v018) | Reactive Module Model - HTTP & Hot Reload | planned |
 | [`v0.1.9`](#roadmap-v019) | Capability-Based Security | planned |
 | [`v0.1.10`](#roadmap-v0110) | Resource Quotas & Multi-tenant | planned |
