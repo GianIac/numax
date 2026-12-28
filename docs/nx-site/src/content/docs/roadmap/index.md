@@ -255,17 +255,17 @@ HTTP requests may be briefly unavailable during reload.
       Serving application traffic does not grant access to node management.
 
 **Hot reload**:
-- [ ] Add `nx reload` for one running reactive guest on a local node.
+- [x] Add `nx reload` for one running reactive guest on a local node.
       The command identifies the target node and replacement WASM artifact
       explicitly. Only the operator can trigger it.
-- [ ] Validate the replacement before switching traffic. If compilation or
+- [x] Validate the replacement before switching traffic. If compilation or
       export validation fails, report the error and keep the old guest serving.
       Before implementation, document what happens if the new guest's `init()`
       fails, including the fate of any writes it has already made.
 - [ ] Keep the node, datastore and peer transports running. A successful reload
       serves the new guest at the same address. CRDT state survives; guest
       memory and globals do not. Event notifications remain best-effort.
-- [ ] Dispatch each admitted HTTP request to at most one guest instance.
+- [x] Dispatch each admitted HTTP request to at most one guest instance.
       Give in-flight requests a bounded time to finish and never replay them
       automatically. During the switch, new requests may receive `503` before
       guest execution.

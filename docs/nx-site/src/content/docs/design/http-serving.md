@@ -215,12 +215,13 @@ On failure of the instance, close admission and fail pending requests with
 graceful stop, bound the active call by the remaining shutdown budget and
 retain the existing rules for `shutdown()` and final flush.
 
-### Requirements for future reload
+### Hot reload
 
 During replacement, an admitted request belongs to at most one guest. Close
 admission before switching, reject new work with `503` and never transfer
-an executing request to the replacement. The reload contract must settle
-the fate of queued work and failed replacement initialization separately.
+an executing request to the replacement. See the
+[hot reload contract](../hot-reload/) for the local operator channel, queued
+requests and failed replacement initialization.
 
 ## Acceptance tests
 

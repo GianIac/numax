@@ -3,7 +3,7 @@ title: CLI
 description: Reference for the `nx` command line interface.
 ---
 
-`nx` is the Numax command line interface. It has five commands:
+`nx` is the Numax command line interface. It has six commands:
 
 ## Contents
 
@@ -22,6 +22,7 @@ description: Reference for the `nx` command line interface.
 - [`nx migrate`](#nx-migrate) - migrate a datastore schema offline
 - [`nx config`](#nx-config) - manage configuration files
 - [`nx serve`](#nx-serve) - run a node without executing a WASM module
+- [`nx reload`](#nx-reload) - replace a running reactive guest on a local node
 - [TOML config file reference](#toml-config-file-reference)
 - [Full two-node example](#full-two-node-example)
 
@@ -104,6 +105,9 @@ The guest handles **all** paths, even `/api/v1/modules`. This grant neither
 starts nor authorizes the management API. `--listen` is for peer sync, not
 application HTTP. See the [HTTP contract](../../design/http-serving/) for
 request limits, error responses and SDK usage. Stop with Ctrl-C.
+
+To opt into local hot reload, add `--reload-socket <SOCKET>` to either
+`--reactive` or `--serve-http`; see [`nx reload`](#nx-reload).
 
 ### Timing
 
@@ -384,6 +388,46 @@ and readiness. See the [Management API guide](/numax/guides/management-api/).
 
 If sync, observability and management are all disabled, the process still waits
 for a shutdown signal and logs a warning.
+
+---
+
+## nx reload
+
+```sh
+nx reload --socket <SOCKET> <WASM>
+```
+
+The target node must have been started with `nx run --reactive` or
+`nx run --serve-http` and `--reload-socket <SOCKET>`. Run `nx reload` as
+the same OS user in a second terminal. Use the same endpoint for both commands.
+
+**Linux and macOS:** use a Unix socket in a private directory. `pwd -P`
+resolves symlinks such as `/tmp` on macOS.
+
+```sh
+mkdir -m 700 ./nx-control
+nx run --serve-http --reload-socket "$(pwd -P)/nx-control/node.sock" app.wasm
+nx reload --socket "$(pwd -P)/nx-control/node.sock" replacement.wasm
+```
+
+**Windows (PowerShell):** use a local named pipe, not a filesystem path or
+a remote host. Choose a different pipe name for each running node.
+
+```powershell
+nx run --serve-http --reload-socket '\\.\pipe\numax-demo' app.wasm
+nx reload --socket '\\.\pipe\numax-demo' replacement.wasm
+```
+
+The CLI sends the replacement file (up to 16 MiB),
+not its path; the node does not have to resolve the path. The application
+and management HTTP endpoints do not support reload.
+
+The replacement keeps the same listener and datastore but starts with
+fresh guest memory. Invalid exports leave the old guest serving. If the
+replacement's `init()` fails, the old guest resumes, but effects that
+already occurred are not rolled back. There is no automatic retry after
+a lost reply. See the [hot reload contract](../../design/hot-reload/) for
+the switch and shutdown behavior.
 
 ---
 
