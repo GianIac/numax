@@ -271,10 +271,10 @@ HTTP requests may be briefly unavailable during reload.
       guest execution.
 
 **Demo**:
-- [ ] Document `examples/collaborative_todo/` on three nodes. Create a todo
-      through the web UI, see it appear on the other devices, then reload one
-      node with a visibly different UI build. The same URL must serve the new
-      build and still show the existing todos.
+- [x] Document [`examples/collaborative_todo/`](https://github.com/GianIac/numax/tree/v0.1.8/examples/collaborative_todo)
+      on three nodes. Create a todo through the web UI, see it appear on the
+      other devices, then reload one node with a visibly different UI build.
+      The same URL must serve the new build and still show the existing todos.
 
 **Release criteria**:
 - [ ] During concurrent edits on a healthy three-node cluster, reload one guest.
