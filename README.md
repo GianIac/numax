@@ -193,6 +193,18 @@ pub extern "C" fn run() {
 
 Same module, any node. State stays local. Sync happens through the runtime.
 
+### Serving a reactive HTTP guest
+
+For a module exporting `init`, `shutdown`, `memory` and `on_request`, grant
+application HTTP access explicitly:
+
+```sh
+nx run --serve-http app.wasm
+```
+
+This runs the guest in reactive mode at `http://127.0.0.1:8080` without enabling node
+management. See the [CLI reference](docs/nx-site/src/content/docs/reference/cli.md#reactive-http) for custom addresses and the separate opt-in for LAN access.
+
 ---
 
 ## Learn more and Try Numax !

@@ -44,7 +44,7 @@ Defined in `main.rs` as:
 
 ```rust
 enum Cli {
-    Run { module, node, ... },
+    Run { module, reactive, http, node, ... },
     Serve { node },
     Config { command: ConfigCommand },
 }
@@ -57,6 +57,13 @@ enum ConfigCommand {
 ```
 
 All parsing is done by clap `#[derive(Parser)]`. No manual argument parsing.
+
+`HttpArgs` belongs only to `run`. Its [reactive HTTP options](../../cli/#reactive-http)
+are deliberately outside the shared node configuration pipeline: neither a
+config file nor an environment variable can grant `network.serve`. The
+`--serve-http` flag grants it explicitly and selects reactive execution. The CLI
+validates the address before starting services and passes the application
+listener to `nx-api` without a management control handle.
 
 ---
 

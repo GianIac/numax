@@ -19,6 +19,10 @@ Sync is not required for lifecycle hooks or timers. Registering a module or
 restarting the node does not start a reactive instance, and the management runs
 endpoint does not start one.
 
+To serve [application HTTP](../http-serving/), use
+`nx run --serve-http module.wasm`. This opts into both reactive execution and
+HTTP serving. Exporting `on_request` alone does not open a listener.
+
 1. **Start.** Export both `init: () -> ()` and `shutdown: () -> ()`. The host
    validates their signatures and resolves optional callback registrations
    before calling `init()` once. Invalid exports fail startup; there is no

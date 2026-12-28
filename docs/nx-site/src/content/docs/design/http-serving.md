@@ -4,16 +4,26 @@ description: Request routing, the Wasm callback ABI, resource limits and failure
 ---
 
 **Status: v0.1.8 development.**
+
 ## Serving an application
 
-`Runtime::start_http_guest` validates the module and returns a dispatcher after
-`init()`. `nx_api::application::Application` handles an already accepted TCP
-connection. Neither API binds an address. The loopback tests supply the listener.
-Use one shared adapter per listener. The following requirements apply to
-operator-controlled serving, not to the low-level connection adapter.
+```sh
+nx run --serve-http app.wasm
+```
 
-Serving requires an explicit `network.serve` grant from the operator and a
-reactive guest with a valid `on_request` export. The default bind address is
+The CLI defaults to `127.0.0.1:8080`. Use `--http-listen` to change the
+address and `--http-allow-non-loopback` to permit an external bind. See the
+[CLI reference](../../reference/cli/#reactive-http) for examples and exposure risks.
+
+`Runtime::start_http_guest` validates the module and returns a dispatcher after
+`init()`. Only then does the CLI bind the socket and pass it to
+`Application::serve_until`. A bind failure shuts the runtime down; it does not
+undo writes made by `init()`. One shared adapter handles all accepted streams.
+On shutdown the listener closes and socket tasks are cancelled and joined
+before the runtime stops the guest. A client may lose its reply.
+
+`--serve-http` is the operator's explicit `network.serve` grant and selects
+reactive execution; a valid `on_request` export is required. The default bind address is
 loopback. An external bind also requires explicit operator opt-in. Invalid
 serving configuration fails startup without exposing a listener. Exporting
 the callback alone does not open a socket.

@@ -250,7 +250,7 @@ HTTP requests may be briefly unavailable during reload.
 - [x] Add an `on_request(req) -> response` callback for reactive modules.
       The guest handles routing; the host enforces request and response size
       limits, bounded queues and execution timeouts.
-- [ ] Require an explicit `network.serve` grant from the operator. Bind to
+- [x] Require an explicit `network.serve` grant from the operator. Bind to
       loopback by default; listening on an external interface requires opt-in.
       Serving application traffic does not grant access to node management.
 
