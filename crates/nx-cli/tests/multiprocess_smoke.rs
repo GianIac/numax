@@ -234,14 +234,7 @@ fn reactive_http_interrupt_during_init_never_opens_listener() {
     let log = std::fs::File::create(&log_path).unwrap();
     let mut node = NodeGuard(
         Command::new(nx_bin())
-            .args([
-                "run",
-                "--reactive",
-                "--grant",
-                "network.serve",
-                "--http-listen",
-                &addr,
-            ])
+            .args(["run", "--serve-http", "--http-listen", &addr])
             .arg(guest)
             .arg("--datastore-path")
             .arg(directory.join("db"))
@@ -280,13 +273,7 @@ fn reactive_http_serves_guest_not_management_and_releases_listener() {
     let addr = occupied.local_addr().unwrap();
     let mut command = Command::new(nx_bin());
     command
-        .args([
-            "run",
-            "--reactive",
-            "--grant",
-            "network.serve",
-            "--http-listen",
-        ])
+        .args(["run", "--serve-http", "--http-listen"])
         .arg(addr.to_string())
         .arg(&guest)
         .arg("--datastore-path")

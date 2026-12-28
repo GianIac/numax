@@ -222,24 +222,35 @@ fn cli_command(color_choice: ColorChoice) -> Command {
         .color(color_choice)
 }
 
+const ONE_SHOT_ARGS: [&str; 8] = [
+    "settle_for",
+    "wait_before_run",
+    "print_gcounter",
+    "print_pncounter",
+    "print_lww_register",
+    "print_lww_map",
+    "print_orset",
+    "print_rga",
+];
+
 #[derive(Args, Debug)]
 struct HttpArgs {
-    /// Serve guest HTTP requests (requires --reactive; does not enable management).
-    #[arg(long, requires = "reactive", value_parser = ["network.serve"])]
-    grant: Option<String>,
+    /// Grant network.serve and run a reactive HTTP guest (does not enable management).
+    #[arg(long, conflicts_with_all = ONE_SHOT_ARGS)]
+    serve_http: bool,
 
-    /// Application HTTP address (default with --grant network.serve: 127.0.0.1:8080).
-    #[arg(long, requires = "grant", value_name = "IP:PORT")]
+    /// Application HTTP address (default with --serve-http: 127.0.0.1:8080).
+    #[arg(long, requires = "serve_http", value_name = "IP:PORT")]
     http_listen: Option<SocketAddr>,
 
     /// Allow an explicitly configured non-loopback application HTTP address.
-    #[arg(long, requires_all = ["grant", "http_listen"])]
+    #[arg(long, requires_all = ["serve_http", "http_listen"])]
     http_allow_non_loopback: bool,
 }
 
 impl HttpArgs {
     fn listen_addr(&self) -> Result<Option<SocketAddr>> {
-        if self.grant.is_none() {
+        if !self.serve_http {
             return Ok(None);
         }
         let addr = self
@@ -266,7 +277,7 @@ enum Cli {
         module: PathBuf,
 
         /// Keep a guest with init and shutdown exports alive until a shutdown signal.
-        #[arg(long, conflicts_with_all = ["settle_for", "wait_before_run", "print_gcounter", "print_pncounter", "print_lww_register", "print_lww_map", "print_orset", "print_rga"])]
+        #[arg(long, conflicts_with_all = ONE_SHOT_ARGS)]
         reactive: bool,
 
         #[command(flatten)]
@@ -1925,7 +1936,7 @@ mod tests {
         }
 
         #[test]
-        fn http_grant_requires_explicit_reactive_serving() {
+        fn serve_http_requires_explicit_opt_in() {
             let parse = |args: &[&str]| {
                 let Cli::Run { http, .. } = Cli::try_parse_from(
                     ["nx", "run", "app.wasm"]
@@ -1937,12 +1948,12 @@ mod tests {
                 };
                 http.listen_addr()
             };
+            assert_eq!(parse(&[]).unwrap(), None);
             assert_eq!(parse(&["--reactive"]).unwrap(), None);
-            assert!(parse(&["--grant", "network.serve"]).is_err());
-            assert!(parse(&["--reactive", "--grant", "network.other"]).is_err());
             assert!(parse(&["--reactive", "--http-listen", "127.0.0.1:8080"]).is_err());
             assert!(parse(&["--reactive", "--http-allow-non-loopback"]).is_err());
-            let grant = ["--reactive", "--grant", "network.serve"];
+            assert!(parse(&["--serve-http", "--http-allow-non-loopback"]).is_err());
+            let grant = ["--serve-http"];
             assert_eq!(
                 parse(&grant).unwrap(),
                 Some("127.0.0.1:8080".parse().unwrap())
@@ -1961,6 +1972,20 @@ mod tests {
                 );
                 args.push("--http-allow-non-loopback");
                 assert_eq!(parse(&args).unwrap(), Some(addr.parse().unwrap()));
+            }
+        }
+
+        #[test]
+        fn serve_http_rejects_one_shot_options() {
+            for (flag, value) in [
+                ("--settle-for", "1s"),
+                ("--wait-before-run", "1s"),
+                ("--print-gcounter", "key"),
+            ] {
+                let error =
+                    Cli::try_parse_from(["nx", "run", "--serve-http", flag, value, "app.wasm"])
+                        .unwrap_err();
+                assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
             }
         }
 
