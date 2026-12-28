@@ -1,7 +1,7 @@
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::{Read, Write};
 use std::net::TcpListener;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -67,7 +67,7 @@ fn assert_success(output: &Output, label: &str) {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn wait_for_http(addr: SocketAddr, authorization: Option<&str>) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
@@ -129,7 +129,7 @@ fn management_request(
     String::from_utf8(response).expect("management response should be UTF-8 in this test")
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn response_body(response: &str) -> &str {
     response
         .split_once("\r\n\r\n")
@@ -211,6 +211,126 @@ fn restart_and_print_counter(nx: &Path, wasm: &Path, data_dir: &Path, label: &st
 
     assert_success(&output, label);
     output
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn reactive_reload_replaces_guest_at_the_same_address() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[cfg(target_os = "macos")]
+    let directory =
+        PathBuf::from("/private/tmp").join(temp_path("reactive-reload").file_name().unwrap());
+    #[cfg(not(target_os = "macos"))]
+    let directory = temp_path("reactive-reload");
+    #[cfg(unix)]
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    #[cfg(windows)]
+    std::fs::create_dir(&directory).unwrap();
+    let directory = directory.canonicalize().unwrap();
+    #[cfg(unix)]
+    let socket = directory.join("node.sock");
+    #[cfg(windows)]
+    let socket = PathBuf::from(format!(r"\\.\pipe\numax-reload-{}", std::process::id()));
+    let old = directory.join("old.wat");
+    let replacement = directory.join("new.wat");
+    let invalid = directory.join("invalid.wat");
+    let malformed = directory.join("malformed.wat");
+    let failed = directory.join("failed.wat");
+    let guest = |init: &str, shutdown: &str, value: char| {
+        format!(
+            r#"(module
+        (import "nx" "http_respond" (func $reply (param i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "\01\c8\00\00\00\01\00\00\00{value}")
+        (func (export "init") {init}) (func (export "shutdown") {shutdown})
+        (func (export "on_request") (param i32)
+            (i32.store8 (i32.const 9) (i32.add (i32.load8_u (i32.const 9)) (i32.const 1)))
+            (drop (call $reply (i32.const 0) (i32.const 10)))))"#
+        )
+    };
+    std::fs::write(&old, guest("", "unreachable", '0')).unwrap();
+    std::fs::write(&replacement, guest("", "", 'a')).unwrap();
+    std::fs::write(&failed, guest("unreachable", "", 'x')).unwrap();
+    std::fs::write(&invalid, "(module (func (export \"init\")))").unwrap();
+    std::fs::write(&malformed, "(module").unwrap();
+    let addr = free_addr();
+    let log_path = directory.join("node.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut node = NodeGuard(
+        Command::new(nx_bin())
+            .args([
+                "run",
+                "--serve-http",
+                "--http-listen",
+                &addr,
+                "--reload-socket",
+            ])
+            .arg(&socket)
+            .arg(&old)
+            .arg("--datastore-path")
+            .arg(directory.join("db"))
+            .env("RUST_LOG", "info")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_node_log(&mut node, &log_path, "reactive reload socket listening");
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let reload = |module: &Path| {
+        Command::new(nx_bin())
+            .args(["reload", "--socket"])
+            .arg(&socket)
+            .arg(module)
+            .output()
+            .unwrap()
+    };
+    let get = |expected| {
+        assert_eq!(
+            response_body(&wait_for_http(addr.parse().unwrap(), None)),
+            expected
+        )
+    };
+    get("1");
+    assert!(!reload(&malformed).status.success());
+    get("2");
+    let error = reload(&invalid);
+    assert!(!error.status.success());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("export validation failed"));
+    get("3");
+    let error = reload(&failed);
+    assert!(!error.status.success());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("not rolled back"));
+    get("4");
+    let success = reload(&replacement);
+    assert_success(&success, "reload valid guest");
+    assert!(String::from_utf8_lossy(&success.stderr).contains("completed with a warning"));
+    get("b");
+    #[cfg(unix)]
+    send_signal(node.0.id(), "TERM");
+    #[cfg(unix)]
+    assert!(wait_for_http_node_exit(&mut node).success());
+    #[cfg(unix)]
+    assert!(!socket.exists());
+    drop(node);
+    #[cfg(windows)]
+    assert!(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&socket)
+            .is_err()
+    );
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(unix)]
@@ -578,10 +698,10 @@ fn serve_starts_authenticated_management_listener_and_stops_it_on_sigterm() {
     assert!(TcpStream::connect(listen).is_err());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct NodeGuard(std::process::Child);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for NodeGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -589,7 +709,7 @@ impl Drop for NodeGuard {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn wait_for_node_log(node: &mut NodeGuard, log_path: &Path, marker: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {

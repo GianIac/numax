@@ -3,8 +3,12 @@ use super::{Runtime, ShutdownSignal, wait_for_shutdown_signal};
 use crate::remote_events::RemoteEvents;
 use anyhow::{Context, Result, ensure};
 use std::{future::Future, time::Duration};
-use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
-use wasmtime::{Instance, Store, TypedFunc};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
+use wasmtime::{ExternType, Instance, Module, Store, TypedFunc, ValType};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 static COMPILER_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -100,14 +104,106 @@ impl RemoteCallback {
 
 pub(super) struct ReactiveModule {
     http: Option<http::Dispatcher>,
+    pause: mpsc::Sender<Pause>,
     stop: Option<oneshot::Sender<()>>,
     worker: JoinHandle<Result<()>>,
     module_id: String,
     events: RemoteEvents,
 }
 
+struct Pause {
+    acknowledged: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+struct PreparedGuest {
+    store: Store<HostState>,
+    shutdown: TypedFunc<(), ()>,
+    callback: Option<RemoteCallback>,
+    timer: Option<GuestTimer>,
+    network: network::Callbacks,
+    request: Option<TypedFunc<u32, ()>>,
+}
+
+fn validate_reload_exports(module: &Module, serving: bool) -> Result<()> {
+    fn signature(
+        mut actual: impl ExactSizeIterator<Item = ValType>,
+        expected: Option<ValType>,
+    ) -> bool {
+        actual.len() == usize::from(expected.is_some())
+            && expected
+                .is_none_or(|expected| actual.next().is_some_and(|ty| ValType::eq(&ty, &expected)))
+    }
+    let has = |name| module.get_export(name).is_some();
+    for (name, required, param, result) in [
+        ("init", true, None, None),
+        ("shutdown", true, None, None),
+        ("on_request", serving, Some(ValType::I32), None),
+        (
+            "on_remote_op",
+            has("nx_remote_op_key"),
+            Some(ValType::I32),
+            None,
+        ),
+        (
+            "nx_remote_op_key",
+            has("on_remote_op"),
+            None,
+            Some(ValType::I64),
+        ),
+        (
+            "on_tick",
+            has("nx_tick_period_ms"),
+            Some(ValType::I64),
+            None,
+        ),
+        (
+            "nx_tick_period_ms",
+            has("on_tick"),
+            None,
+            Some(ValType::I32),
+        ),
+        ("on_peer_connected", false, Some(ValType::I32), None),
+        ("on_peer_disconnected", false, Some(ValType::I32), None),
+        (
+            "on_message",
+            has("nx_message_topic"),
+            Some(ValType::I32),
+            None,
+        ),
+        (
+            "nx_message_topic",
+            has("on_message"),
+            None,
+            Some(ValType::I64),
+        ),
+    ] {
+        let export = module.get_export(name);
+        if export.is_none() && !required {
+            continue;
+        }
+        let Some(ExternType::Func(function)) = export else {
+            anyhow::bail!("missing or invalid function export {name}");
+        };
+        ensure!(
+            signature(function.params(), param) && signature(function.results(), result),
+            "invalid signature for {name}"
+        );
+    }
+    if serving || has("on_request") || has("on_remote_op") || has("on_message") {
+        ensure!(
+            matches!(module.get_export("memory"), Some(ExternType::Memory(memory)) if !memory.is_64() && !memory.is_shared()),
+            "missing or invalid wasm32 memory export"
+        );
+    }
+    Ok(())
+}
+
 impl ReactiveModule {
     pub(super) async fn stop(mut self, budget: Duration) -> Result<()> {
+        if let Some(http) = &self.http {
+            http.pause();
+        }
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -165,60 +261,159 @@ impl Runtime {
         self.start_guest(bytes, budget, false).await
     }
 
+    pub async fn start_reactive_guest(&mut self, bytes: &[u8]) -> Result<()> {
+        self.start_reactive(bytes, STARTUP_TIMEOUT).await
+    }
+
     async fn start_guest(&mut self, bytes: &[u8], budget: Duration, serving: bool) -> Result<()> {
         ensure!(self.reactive.is_none(), "reactive module already active");
         let module_id = self.config.module_id.clone();
         let startup = async {
-            let slot = COMPILER_SLOT
-                .acquire()
-                .await
-                .context("reactive compiler closed")?;
-            let bytes = bytes.to_owned();
-            let executor = self.executor.clone();
-            let (finished, compiled) = oneshot::channel();
-            std::thread::Builder::new()
-                .name("nx-reactive-compile".into())
-                .spawn(move || {
-                    let _slot = slot;
-                    if !finished.is_closed() {
-                        let _ = finished.send(executor.compile(&bytes));
-                    }
-                })
-                .context("start reactive compiler")?;
-            let compiled = compiled.await.context("reactive compiler stopped")??;
-            let (mut store, instance, _) = self.executor.instantiate(compiled, &module_id).await?;
-            let init = instance
-                .get_typed_func::<(), ()>(&mut store, "init")
-                .map_err(|error| anyhow::anyhow!("expected init: () -> (): {error}"))?;
-            let shutdown = instance
-                .get_typed_func::<(), ()>(&mut store, "shutdown")
-                .map_err(|error| anyhow::anyhow!("expected shutdown: () -> (): {error}"))?;
-            let callback = RemoteCallback::resolve(&instance, &mut store).await?;
-            let timer = GuestTimer::resolve(&instance, &mut store).await?;
-            let network = network::Callbacks::resolve(&instance, &mut store).await?;
-            let request = if serving || instance.get_export(&mut store, "on_request").is_some() {
-                instance
-                    .get_memory(&mut store, "memory")
-                    .context("missing HTTP memory")?;
-                let function = instance
-                    .get_typed_func::<u32, ()>(&mut store, "on_request")
-                    .map_err(|error| {
-                        anyhow::anyhow!("expected on_request: (i32) -> (): {error}")
-                    })?;
-                serving.then_some(function)
-            } else {
-                None
-            };
-            init.call_async(&mut store, ())
-                .await
-                .map_err(|error| anyhow::anyhow!("init failed: {error}"))?;
-            Ok::<_, anyhow::Error>((store, shutdown, callback, timer, network, request))
+            let compiled = self.compile_reactive(bytes).await?;
+            self.prepare_guest(compiled, serving).await
         };
-        let (mut store, shutdown, callback, timer, network, request) = timeout(budget, startup)
+        let guest = timeout(budget, startup)
             .await
             .with_context(|| format!("module {module_id}: initialization timed out"))?
             .with_context(|| format!("module {module_id}: reactive startup failed"))?;
+        self.activate_guest(guest, None);
+        Ok(())
+    }
+
+    async fn compile_reactive(&self, bytes: &[u8]) -> Result<(Module, String)> {
+        let slot = COMPILER_SLOT
+            .acquire()
+            .await
+            .context("reactive compiler closed")?;
+        let bytes = bytes.to_owned();
+        let executor = self.executor.clone();
+        let (finished, compiled) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("nx-reactive-compile".into())
+            .spawn(move || {
+                let _slot = slot;
+                if !finished.is_closed() {
+                    let _ = finished.send(executor.compile(&bytes));
+                }
+            })
+            .context("start reactive compiler")?;
+        compiled.await.context("reactive compiler stopped")?
+    }
+
+    async fn prepare_guest(
+        &self,
+        compiled: (Module, String),
+        serving: bool,
+    ) -> Result<PreparedGuest> {
+        let (mut store, instance, _) = self
+            .executor
+            .instantiate(compiled, &self.config.module_id)
+            .await?;
+        let init = instance
+            .get_typed_func::<(), ()>(&mut store, "init")
+            .map_err(|error| anyhow::anyhow!("expected init: () -> (): {error}"))?;
+        let shutdown = instance
+            .get_typed_func::<(), ()>(&mut store, "shutdown")
+            .map_err(|error| anyhow::anyhow!("expected shutdown: () -> (): {error}"))?;
+        let callback = RemoteCallback::resolve(&instance, &mut store).await?;
+        let timer = GuestTimer::resolve(&instance, &mut store).await?;
+        let network = network::Callbacks::resolve(&instance, &mut store).await?;
+        let request = if serving || instance.get_export(&mut store, "on_request").is_some() {
+            instance
+                .get_memory(&mut store, "memory")
+                .context("missing HTTP memory")?;
+            let function = instance
+                .get_typed_func::<u32, ()>(&mut store, "on_request")
+                .map_err(|error| anyhow::anyhow!("expected on_request: (i32) -> (): {error}"))?;
+            serving.then_some(function)
+        } else {
+            None
+        };
+        init.call_async(&mut store, ())
+            .await
+            .map_err(|error| anyhow::anyhow!("init failed: {error}"))?;
+        Ok(PreparedGuest {
+            store,
+            shutdown,
+            callback,
+            timer,
+            network,
+            request,
+        })
+    }
+
+    /// Replace the active guest. Cancellation is terminal for this operation: the
+    /// caller must proceed to node shutdown, not resume serving independently.
+    pub async fn reload_reactive_guest(&mut self, bytes: &[u8]) -> Result<Option<anyhow::Error>> {
+        let old = self
+            .reactive
+            .as_ref()
+            .context("no running reactive guest")?;
+        ensure!(!old.worker.is_finished(), "no running reactive guest");
+        let http = old.http.clone();
+        let compiled = timeout(STARTUP_TIMEOUT, self.compile_reactive(bytes))
+            .await
+            .context("reload compilation timed out")??;
+        validate_reload_exports(&compiled.0, http.is_some())
+            .context("reload export validation failed")?;
+        let sender = http.as_ref().and_then(http::Dispatcher::pause);
+        let (acknowledged, paused) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        let pause = async {
+            old.pause
+                .send(Pause {
+                    acknowledged,
+                    resume: resumed,
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("reactive worker is no longer running"))?;
+            paused
+                .await
+                .context("reactive worker stopped before pausing")
+        };
+        let attempt = match timeout(CALLBACK_TIMEOUT * 2, pause).await {
+            Ok(Ok(())) => timeout(
+                STARTUP_TIMEOUT,
+                self.prepare_guest(compiled, http.is_some()),
+            )
+            .await
+            .context("replacement startup timed out")
+            .and_then(|result| result)
+            .context("replacement startup failed; guest effects are not rolled back"),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(anyhow::anyhow!("reactive worker did not pause in time")),
+        };
+        let guest = match attempt {
+            Ok(guest) => guest,
+            Err(error) => {
+                if let (Some(http), Some(sender)) = (&http, sender) {
+                    http.resume(sender);
+                }
+                let _ = resume.send(());
+                return Err(error);
+            }
+        };
+        let old = self
+            .reactive
+            .take()
+            .context("reactive guest disappeared during reload")?;
+        let warning = old.stop(CALLBACK_TIMEOUT).await.err();
+        self.activate_guest(guest, http);
+        Ok(warning)
+    }
+
+    fn activate_guest(&mut self, guest: PreparedGuest, http: Option<http::Dispatcher>) {
+        let PreparedGuest {
+            mut store,
+            shutdown,
+            callback,
+            timer,
+            network,
+            request,
+        } = guest;
+        let module_id = self.config.module_id.clone();
         let (stop, mut stopped) = oneshot::channel();
+        let (pause, mut pauses) = mpsc::channel::<Pause>(1);
         let events = self
             .sync_manager
             .as_ref()
@@ -230,8 +425,16 @@ impl Runtime {
         let mut network_receiver = events.subscribe_network(network.filter.clone());
         let mut timer = timer.map(GuestTimer::start);
         let guest_id = module_id.clone();
-        let (http, mut requests) = http::Dispatcher::channel();
+        let (http, mut requests) = match http {
+            Some(http) => {
+                let (sender, receiver) = mpsc::channel(http::QUEUE);
+                http.resume(sender);
+                (http, receiver)
+            }
+            None => http::Dispatcher::channel(),
+        };
         let http = request.as_ref().map(|_| http);
+        let worker_http = http.clone();
         let worker = tokio::spawn(async move {
             let mut subscription = subscription;
             let mut prefer_http = false;
@@ -261,6 +464,21 @@ impl Runtime {
                 let call = tokio::select! {
                     biased;
                     stop = &mut stopped => break stop.is_ok(),
+                    Some(mut pause) = pauses.recv() => {
+                        if pause.resume.try_recv().is_ok() {
+                            continue;
+                        }
+                        if let Some(http) = &worker_http {
+                            http.discard_paused(&mut requests);
+                        }
+                        let _ = pause.acknowledged.send(());
+                        tokio::select! {
+                            biased;
+                            stop = &mut stopped => break stop.is_ok(),
+                            resume = pause.resume => if resume.is_err() { break stopped.await.is_ok(); },
+                        }
+                        continue;
+                    }
                     call = next => match call { Some(call) => call, None => break stopped.await.is_ok() },
                 };
                 let name = call.name();
@@ -290,12 +508,12 @@ impl Runtime {
         tracing::info!(%module_id, "reactive module ready");
         self.reactive = Some(ReactiveModule {
             http,
+            pause,
             stop: Some(stop),
             worker,
             module_id,
             events,
         });
-        Ok(())
     }
 }
 
@@ -324,6 +542,124 @@ mod tests {
         })
         .unwrap();
         (directory, runtime)
+    }
+
+    #[tokio::test]
+    async fn reload_drains_active_request_without_replaying_queued_work() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::sync::Notify;
+
+        let (_directory, mut runtime) = runtime();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let (host_entered, host_release, host_counts) =
+            (entered.clone(), release.clone(), counts.clone());
+        Arc::get_mut(&mut runtime.executor)
+            .unwrap()
+            .linker
+            .func_wrap_async("test", "barrier", move |_, (generation,): (u32,)| {
+                let (entered, release, counts) = (
+                    host_entered.clone(),
+                    host_release.clone(),
+                    host_counts.clone(),
+                );
+                Box::new(async move {
+                    counts[generation as usize].fetch_add(1, Ordering::Relaxed);
+                    if generation == 0 {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                })
+            })
+            .unwrap();
+        let guest = |generation| {
+            format!(
+                r#"(module
+            (import "test" "barrier" (func $barrier (param i32)))
+            (import "nx" "http_respond" (func $reply (param i32 i32) (result i32)))
+            (memory (export "memory") 1) (data (i32.const 0) "\01\c8\00\00\00\00\00\00\00")
+            (func (export "init")) (func (export "shutdown"))
+            (func (export "on_request") (param i32)
+                (call $barrier (i32.const {generation}))
+                (drop (call $reply (i32.const 0) (i32.const 9)))))"#
+            )
+        };
+        let new = guest(1);
+        runtime.executor.compile(new.as_bytes()).unwrap();
+        let dispatch = runtime.start_http_guest(guest(0).as_bytes()).await.unwrap();
+        let admit = || {
+            dispatch.admit(
+                "GET",
+                "/",
+                &[],
+                tokio::time::Instant::now() + STARTUP_TIMEOUT,
+            )
+        };
+        let active = tokio::spawn(admit().unwrap().dispatch());
+        timeout(STARTUP_TIMEOUT, entered.notified()).await.unwrap();
+        let mut queued = Box::pin(admit().unwrap().dispatch());
+        assert!(
+            queued
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        let (reloaded, ()) = tokio::join!(runtime.reload_reactive_guest(new.as_bytes()), async {
+            timeout(CALLBACK_TIMEOUT, async {
+                while admit().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            release.notify_one();
+        });
+        assert!(reloaded.unwrap().is_none());
+        assert_eq!(active.await.unwrap().unwrap().response.status, 200);
+        assert!(matches!(queued.await, Err(503)));
+        assert_eq!(
+            admit().unwrap().dispatch().await.unwrap().response.status,
+            200
+        );
+        assert_eq!(
+            counts.each_ref().map(|count| count.load(Ordering::Relaxed)),
+            [1, 1]
+        );
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_preserves_confirmed_crdt_write_from_failed_init() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = || RuntimeConfig {
+            datastore_path: directory.path().into(),
+            sync: Some(crate::sync_config::SyncConfig::new().with_listen_addr("127.0.0.1:0")),
+            ..RuntimeConfig::default()
+        };
+        let mut runtime = Runtime::new(config()).unwrap();
+        runtime.start_sync().await.unwrap();
+        runtime.start_reactive_guest(STATEFUL).await.unwrap();
+        let candidate = br#"(module
+            (import "nx" "crdt_gcounter_inc" (func $inc (param i32 i32 i64) (result i32)))
+            (memory (export "memory") 1) (data (i32.const 0) "reload")
+            (func (export "init")
+                (if (call $inc (i32.const 0) (i32.const 6) (i64.const 1)) (then unreachable))
+                unreachable)
+            (func (export "shutdown") unreachable))"#;
+        let error = runtime.reload_reactive_guest(candidate).await.unwrap_err();
+        assert!(error.to_string().contains("not rolled back"));
+        assert_eq!(runtime.get_counter_value("reload").await, Some(1));
+        runtime.shutdown().await.unwrap();
+        assert_eq!(runtime.store.get(b"done").unwrap(), Some(vec![1]));
+        drop(runtime);
+        let mut restarted = Runtime::new(config()).unwrap();
+        restarted.start_sync().await.unwrap();
+        assert_eq!(restarted.get_counter_value("reload").await, Some(1));
+        restarted.shutdown().await.unwrap();
     }
 
     #[tokio::test]

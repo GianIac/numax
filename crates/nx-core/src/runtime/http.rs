@@ -1,5 +1,5 @@
 use super::HostState;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, timeout_at};
 use wasmtime::{Caller, Linker, Store, TypedFunc};
@@ -131,7 +131,7 @@ pub(super) fn register(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
 
 #[derive(Clone)]
 pub struct Dispatcher {
-    sender: mpsc::Sender<Job>,
+    target: Arc<Mutex<Option<Arc<mpsc::Sender<Job>>>>>,
     slots: Arc<Semaphore>,
     requests: Arc<Semaphore>,
     responses: Arc<Semaphore>,
@@ -139,6 +139,7 @@ pub struct Dispatcher {
 
 pub struct Admission {
     dispatcher: Dispatcher,
+    target: Arc<mpsc::Sender<Job>>,
     slot: OwnedSemaphorePermit,
     memory: OwnedSemaphorePermit,
     bytes: Vec<u8>,
@@ -152,6 +153,8 @@ pub struct Reply {
 }
 
 pub(super) struct Job {
+    dispatcher: Dispatcher,
+    target: Arc<mpsc::Sender<Job>>,
     bytes: Vec<u8>,
     slot: OwnedSemaphorePermit,
     _memory: OwnedSemaphorePermit,
@@ -162,17 +165,43 @@ pub(super) struct Job {
 
 impl Dispatcher {
     pub(super) fn channel() -> (Self, mpsc::Receiver<Job>) {
-        let (sender, receiver) = mpsc::channel(QUEUE);
         let response_pool = RESPONSE_SPACE * 2;
-        (
-            Self {
-                sender,
-                slots: Arc::new(Semaphore::new(QUEUE)),
-                requests: Arc::new(Semaphore::new((32 << 20) - response_pool)),
-                responses: Arc::new(Semaphore::new(response_pool)),
-            },
-            receiver,
-        )
+        let dispatcher = Self {
+            target: Arc::default(),
+            slots: Arc::new(Semaphore::new(QUEUE)),
+            requests: Arc::new(Semaphore::new((32 << 20) - response_pool)),
+            responses: Arc::new(Semaphore::new(response_pool)),
+        };
+        let (sender, receiver) = mpsc::channel(QUEUE);
+        dispatcher.resume(sender);
+        (dispatcher, receiver)
+    }
+
+    pub(super) fn pause(&self) -> Option<mpsc::Sender<Job>> {
+        self.target
+            .lock()
+            .expect("HTTP dispatcher poisoned")
+            .take()
+            .map(|target| (*target).clone())
+    }
+
+    pub(super) fn resume(&self, sender: mpsc::Sender<Job>) {
+        *self.target.lock().expect("HTTP dispatcher poisoned") = Some(Arc::new(sender));
+    }
+
+    pub(super) fn discard_paused(&self, requests: &mut mpsc::Receiver<Job>) {
+        let target = self.target.lock().expect("HTTP dispatcher poisoned");
+        if target.is_none() {
+            while requests.try_recv().is_ok() {}
+        }
+    }
+
+    fn current(&self, target: &Arc<mpsc::Sender<Job>>) -> bool {
+        self.target
+            .lock()
+            .expect("HTTP dispatcher poisoned")
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, target))
     }
 
     pub fn admit(
@@ -182,9 +211,13 @@ impl Dispatcher {
         headers: &[(&str, &[u8])],
         deadline: Instant,
     ) -> Result<Admission, u16> {
-        if self.sender.is_closed() {
-            return Err(503);
-        }
+        let sender = self
+            .target
+            .lock()
+            .expect("HTTP dispatcher poisoned")
+            .clone()
+            .filter(|sender| !sender.is_closed())
+            .ok_or(503u16)?;
         if method.len() > 32 {
             return Err(400);
         }
@@ -221,6 +254,7 @@ impl Dispatcher {
         let body_offset = bytes.len();
         Ok(Admission {
             dispatcher: self.clone(),
+            target: sender,
             slot,
             memory,
             bytes,
@@ -257,19 +291,33 @@ impl Admission {
         let len = (self.bytes.len() - self.body_offset) as u32;
         self.bytes[self.body_offset - 4..self.body_offset].copy_from_slice(&len.to_le_bytes());
         let (reply, result) = oneshot::channel();
-        self.dispatcher
-            .sender
-            .try_send(Job {
-                bytes: self.bytes,
-                slot: self.slot,
-                _memory: self.memory,
-                deadline: self.deadline,
-                responses: self.dispatcher.responses,
-                reply,
-            })
-            .map_err(|_| 503u16)?;
+        {
+            let target = self
+                .dispatcher
+                .target
+                .lock()
+                .expect("HTTP dispatcher poisoned");
+            if !target
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.target))
+            {
+                return Err(503);
+            }
+            self.target
+                .try_send(Job {
+                    dispatcher: self.dispatcher.clone(),
+                    target: self.target.clone(),
+                    bytes: self.bytes,
+                    slot: self.slot,
+                    _memory: self.memory,
+                    deadline: self.deadline,
+                    responses: self.dispatcher.responses.clone(),
+                    reply,
+                })
+                .map_err(|_| 503u16)?;
+        }
         tracing::debug!(
-            depth = QUEUE - self.dispatcher.sender.capacity(),
+            depth = QUEUE - self.target.capacity(),
             "HTTP request queued"
         );
         timeout_at(self.deadline, result)
@@ -286,6 +334,10 @@ impl Job {
         store: &mut Store<HostState>,
     ) -> anyhow::Result<()> {
         drop(self.slot);
+        if !self.dispatcher.current(&self.target) {
+            let _ = self.reply.send(Err(503));
+            return Ok(());
+        }
         if self.reply.is_closed() || Instant::now() >= self.deadline {
             let _ = self.reply.send(Err(504));
             return Ok(());
@@ -333,6 +385,36 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reload_does_not_transfer_old_admissions() {
+        let (dispatcher, mut old) = Dispatcher::channel();
+        let admit = || {
+            dispatcher.admit(
+                "GET",
+                "/",
+                &[],
+                Instant::now() + std::time::Duration::from_secs(5),
+            )
+        };
+        let reading = admit().unwrap();
+        let mut queued = Box::pin(admit().unwrap().dispatch());
+        assert!(
+            queued
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        dispatcher.pause().unwrap();
+        assert!(matches!(admit(), Err(503)));
+        assert!(old.try_recv().is_ok());
+        let (sender, mut new) = mpsc::channel(QUEUE);
+        dispatcher.resume(sender);
+        assert!(matches!(reading.dispatch().await, Err(503)));
+        assert!(matches!(queued.await, Err(503)));
+        assert!(new.try_recv().is_err());
+        assert!(admit().is_ok());
+    }
 
     #[test]
     fn http_capacity_is_recovered() {

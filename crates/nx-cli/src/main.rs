@@ -1,4 +1,6 @@
 mod config;
+#[cfg(any(unix, windows))]
+mod reload;
 
 use std::ffi::OsString;
 use std::fs;
@@ -283,6 +285,10 @@ enum Cli {
         #[command(flatten)]
         http: HttpArgs,
 
+        /// Enable local operator reloads on a Unix socket or Windows named pipe.
+        #[arg(long, value_name = "SOCKET")]
+        reload_socket: Option<PathBuf>,
+
         #[command(flatten)]
         node: NodeArgs,
 
@@ -323,6 +329,17 @@ enum Cli {
     Serve {
         #[command(flatten)]
         node: NodeArgs,
+    },
+
+    /// Replace the reactive guest of a running local node
+    Reload {
+        /// Private Unix socket or local Windows named pipe of the target node.
+        #[arg(long, value_name = "SOCKET")]
+        socket: PathBuf,
+
+        /// Replacement WebAssembly artifact.
+        #[arg(value_name = "WASM")]
+        module: PathBuf,
     },
 
     /// Inspect and validate Numax configuration files
@@ -513,12 +530,26 @@ fn runtime_config_from_effective(
     (config, discovery)
 }
 
+async fn start_http_application(
+    runtime: &mut Runtime,
+    bytes: &[u8],
+    addr: SocketAddr,
+) -> Result<(Application, tokio::net::TcpListener)> {
+    let guest = runtime.start_http_guest(bytes).await?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("cannot bind application HTTP listener at {addr}"))?;
+    info!(address = %listener.local_addr()?, "application HTTP listening");
+    Ok((Application::new(guest), listener))
+}
+
 async fn real_main(cli: Cli) -> Result<()> {
     match cli {
         Cli::Run {
             module,
             reactive,
             http,
+            reload_socket,
             node,
             settle_for,
             wait_before_run,
@@ -530,6 +561,15 @@ async fn real_main(cli: Cli) -> Result<()> {
             print_rga,
         } => {
             let http_addr = http.listen_addr()?;
+            anyhow::ensure!(
+                reload_socket.is_none() || reactive || http_addr.is_some(),
+                "--reload-socket requires --reactive or --serve-http"
+            );
+            #[cfg(not(any(unix, windows)))]
+            anyhow::ensure!(
+                reload_socket.is_none(),
+                "reactive guest reload requires Unix or Windows"
+            );
             check_module_path(&module)?;
             let resolved = resolve_node_args(node)?;
             let effective = resolved.effective;
@@ -563,20 +603,19 @@ async fn real_main(cli: Cli) -> Result<()> {
             let run_result: Result<()> = async {
                 rt.start_observability().await?;
                 rt.start_sync().await?;
+                #[cfg(any(unix, windows))]
+                if let Some(path) = reload_socket {
+                    return reload::run(&mut rt, &bytes, http_addr, &path).await;
+                }
                 if let Some(addr) = http_addr {
                     let shutdown = wait_for_shutdown_signal();
                     tokio::pin!(shutdown);
-                    let guest = tokio::select! {
+                    let (app, listener) = tokio::select! {
                         biased;
                         _ = &mut shutdown => return Ok(()),
-                        guest = rt.start_http_guest(&bytes) => guest?,
+                        app = start_http_application(&mut rt, &bytes, addr) => app?,
                     };
-                    let listener =
-                        tokio::net::TcpListener::bind(addr).await.with_context(|| {
-                            format!("cannot bind application HTTP listener at {addr}")
-                        })?;
-                    info!(address = %listener.local_addr()?, "application HTTP listening");
-                    return Application::new(guest)
+                    return app
                         .serve_until(listener, shutdown)
                         .await
                         .context("application HTTP server failed");
@@ -656,6 +695,15 @@ async fn real_main(cli: Cli) -> Result<()> {
 
             run_result?;
             shutdown_result?;
+        }
+        Cli::Reload { socket, module } => {
+            #[cfg(any(unix, windows))]
+            reload::request(&socket, &module).await?;
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = (socket, module);
+                anyhow::bail!("reactive guest reload requires Unix or Windows");
+            }
         }
         Cli::Serve { node } => {
             let resolved = resolve_node_args(node)?;
