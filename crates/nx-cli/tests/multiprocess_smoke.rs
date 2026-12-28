@@ -67,7 +67,7 @@ fn assert_success(output: &Output, label: &str) {
     );
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 fn wait_for_http(addr: SocketAddr, authorization: Option<&str>) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
@@ -96,7 +96,7 @@ fn wait_for_http(addr: SocketAddr, authorization: Option<&str>) -> String {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn management_request(
     addr: SocketAddr,
     method: &str,
@@ -245,12 +245,31 @@ fn reactive_reload_replaces_guest_at_the_same_address() {
         format!(
             r#"(module
         (import "nx" "http_respond" (func $reply (param i32 i32) (result i32)))
+        (import "nx" "event_read" (func $read (param i32 i32) (result i32)))
+        (import "nx" "host_log" (func $log (param i32 i32)))
+        (import "nx" "crdt_gcounter_inc" (func $inc (param i32 i32 i64) (result i32)))
+        (import "nx" "crdt_gcounter_value" (func $value (param i32 i32 i32 i32) (result i32)))
         (memory (export "memory") 1)
-        (data (i32.const 0) "\01\c8\00\00\00\01\00\00\00{value}")
+        (data (i32.const 0) "\01\c8\00\00\00\04\00\00\00{value}000")
+        (data (i32.const 32) "reload")
+        (data (i32.const 48) "remote callback {value}")
+        (global $requests (mut i32) (i32.const 0))
         (func (export "init") {init}) (func (export "shutdown") {shutdown})
-        (func (export "on_request") (param i32)
-            (i32.store8 (i32.const 9) (i32.add (i32.load8_u (i32.const 9)) (i32.const 1)))
-            (drop (call $reply (i32.const 0) (i32.const 10)))))"#
+        (func (export "nx_remote_op_key") (result i64) (i64.const 137438953478))
+        (func (export "on_remote_op") (param i32) (call $log (i32.const 48) (i32.const 17)))
+        (func (export "on_request") (param $len i32)
+            (if (i32.ne (call $read (i32.const 128) (local.get $len)) (local.get $len))
+                (then unreachable))
+            (if (i32.eq (i32.load8_u (i32.const 133)) (i32.const 80))
+                (then (if (call $inc (i32.const 32) (i32.const 6) (i64.const 1))
+                    (then unreachable))))
+            (if (i32.ne (call $value (i32.const 32) (i32.const 6) (i32.const 80) (i32.const 8)) (i32.const 8))
+                (then unreachable))
+            (global.set $requests (i32.add (global.get $requests) (i32.const 1)))
+            (i32.store8 (i32.const 10) (i32.add (i32.load8_u (i32.const 10)) (i32.const 1)))
+            (i32.store8 (i32.const 11) (i32.add (global.get $requests) (i32.const 48)))
+            (i32.store8 (i32.const 12) (i32.add (i32.load8_u (i32.const 80)) (i32.const 48)))
+            (drop (call $reply (i32.const 0) (i32.const 13)))))"#
         )
     };
     std::fs::write(&old, guest("", "unreachable", '0')).unwrap();
@@ -258,29 +277,87 @@ fn reactive_reload_replaces_guest_at_the_same_address() {
     std::fs::write(&failed, guest("unreachable", "", 'x')).unwrap();
     std::fs::write(&invalid, "(module (func (export \"init\")))").unwrap();
     std::fs::write(&malformed, "(module").unwrap();
-    let addr = free_addr();
-    let log_path = directory.join("node.log");
-    let log = std::fs::File::create(&log_path).unwrap();
-    let mut node = NodeGuard(
-        Command::new(nx_bin())
-            .args([
-                "run",
-                "--serve-http",
-                "--http-listen",
-                &addr,
-                "--reload-socket",
-            ])
-            .arg(&socket)
-            .arg(&old)
-            .arg("--datastore-path")
-            .arg(directory.join("db"))
-            .env("RUST_LOG", "info")
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap(),
+    let spawn = |name: &str, guest: &Path, extra: &[&std::ffi::OsStr]| {
+        let log_path = directory.join(format!("{name}.log"));
+        let log = std::fs::File::create(&log_path).unwrap();
+        let node = NodeGuard(
+            Command::new(nx_bin())
+                .args([
+                    "run",
+                    "--serve-http",
+                    "--http-listen",
+                    "127.0.0.1:0",
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--observability-listen",
+                    "127.0.0.1:0",
+                    "--log-format",
+                    "json",
+                ])
+                .args(extra)
+                .arg(guest)
+                .arg("--datastore-path")
+                .arg(directory.join(format!("{name}-db")))
+                .env("RUST_LOG", "info")
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+        );
+        (node, log_path)
+    };
+    let address = |node: &mut NodeGuard, log: &Path, message: &str, field: &str| -> SocketAddr {
+        wait_for_node_log(node, log, &format!("\"message\":\"{message}\""));
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|entry| entry["fields"]["message"] == message)
+            .unwrap()["fields"][field]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let (mut node, log_path) = spawn(
+        "node",
+        &old,
+        &["--reload-socket".as_ref(), socket.as_os_str()],
     );
     wait_for_node_log(&mut node, &log_path, "reactive reload socket listening");
+    let addr = address(
+        &mut node,
+        &log_path,
+        "application HTTP listening",
+        "address",
+    );
+    let transport = address(&mut node, &log_path, "listening", "addr").to_string();
+    let metrics = address(
+        &mut node,
+        &log_path,
+        "observability endpoint started",
+        "addr",
+    );
+    let (mut peer, peer_log) = spawn(
+        "peer",
+        &replacement,
+        &["--peer".as_ref(), transport.as_ref()],
+    );
+    let peer_addr = address(
+        &mut peer,
+        &peer_log,
+        "application HTTP listening",
+        "address",
+    );
+    let peer_metrics = address(
+        &mut peer,
+        &peer_log,
+        "observability endpoint started",
+        "addr",
+    );
+    for (process, log) in [(&mut node, &log_path), (&mut peer, &peer_log)] {
+        wait_for_node_log(process, log, "\"message\":\"peer connected\"");
+    }
     #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
@@ -294,34 +371,89 @@ fn reactive_reload_replaces_guest_at_the_same_address() {
             .output()
             .unwrap()
     };
-    let get = |expected| {
-        assert_eq!(
-            response_body(&wait_for_http(addr.parse().unwrap(), None)),
-            expected
-        )
+    let http = |addr, method, path| {
+        let response = management_request(addr, method, path, None, None, b"");
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        response_body(&response).to_owned()
     };
-    get("1");
+    let peer_counts = |addr| {
+        let body = http(addr, "GET", "/metrics");
+        [
+            "numax_peers_connected",
+            "numax_peer_connects_total",
+            "numax_peer_disconnects_total",
+        ]
+        .map(|metric| {
+            body.lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(' ')?;
+                    (name == metric).then(|| value.parse::<u64>().unwrap())
+                })
+                .unwrap_or_else(|| panic!("missing metric {metric}"))
+        })
+    };
+    let count_handshakes = |log: &Path, marker| {
+        std::fs::read_to_string(log)
+            .unwrap()
+            .matches(marker)
+            .count()
+    };
+    let before = [peer_counts(metrics), peer_counts(peer_metrics)];
+    assert_eq!(before, [[1, 1, 0]; 2]);
+    assert_eq!(
+        count_handshakes(&log_path, "\"message\":\"incoming peer connected\""),
+        1
+    );
+    assert_eq!(
+        count_handshakes(&peer_log, "\"message\":\"handshake complete\""),
+        1
+    );
+
+    assert_eq!(http(peer_addr, "POST", "/"), "a111");
+    wait_for_node_log(&mut node, &log_path, "[guest] remote callback 0");
+    let get = |expected| assert_eq!(http(addr, "GET", "/"), expected);
+    get("0111");
     assert!(!reload(&malformed).status.success());
-    get("2");
+    get("0221");
     let error = reload(&invalid);
     assert!(!error.status.success());
     assert!(String::from_utf8_lossy(&error.stderr).contains("export validation failed"));
-    get("3");
+    get("0331");
     let error = reload(&failed);
     assert!(!error.status.success());
     assert!(String::from_utf8_lossy(&error.stderr).contains("not rolled back"));
-    get("4");
+    get("0441");
     let success = reload(&replacement);
     assert_success(&success, "reload valid guest");
     assert!(String::from_utf8_lossy(&success.stderr).contains("completed with a warning"));
-    get("b");
+    get("a111");
+    assert_eq!(http(peer_addr, "POST", "/"), "a222");
+    wait_for_node_log(&mut node, &log_path, "[guest] remote callback a");
+    get("a222");
+    assert_eq!(http(addr, "POST", "/"), "a333");
+    wait_for_node_log(&mut peer, &peer_log, "[guest] remote callback a");
+    assert_eq!(http(peer_addr, "GET", "/"), "a333");
+    assert_eq!([peer_counts(metrics), peer_counts(peer_metrics)], before);
+    assert_eq!(
+        count_handshakes(&log_path, "\"message\":\"incoming peer connected\""),
+        1
+    );
+    assert_eq!(
+        count_handshakes(&peer_log, "\"message\":\"handshake complete\""),
+        1
+    );
     #[cfg(unix)]
     send_signal(node.0.id(), "TERM");
     #[cfg(unix)]
     assert!(wait_for_http_node_exit(&mut node).success());
     #[cfg(unix)]
     assert!(!socket.exists());
+    #[cfg(unix)]
+    send_signal(peer.0.id(), "TERM");
+    #[cfg(unix)]
+    assert!(wait_for_http_node_exit(&mut peer).success());
     drop(node);
+    drop(peer);
     #[cfg(windows)]
     assert!(
         std::fs::OpenOptions::new()

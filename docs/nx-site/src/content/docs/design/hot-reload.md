@@ -81,12 +81,13 @@ the outcome unknown to the client; it must not retry automatically.
    its `shutdown()` yet.
 4. **Publish once.** After successful startup, retire the paused guest within
    a fixed budget, then publish the new guest for requests and events.
-   Preserve the node identity,
-   datastore, sync manager, peer transports, application listener and
-   listener-wide resource limits. An old worker's stop, failure or drop
-   must not close the new worker's subscriptions. Events lost at the switch
-   are not replayed. Do not start the old `shutdown()` while a new callback
-   can run; bound finalization before reopening admission. A finalization
+   Preserve the node identity, datastore, sync manager, peer transports,
+   application listener and listener-wide resource limits. CRDT state
+   survives, but the replacement starts with its own memory and globals.
+   An old worker's stop, failure or drop must not close the new worker's
+   subscriptions. Event notifications remain best-effort: events lost at
+   the switch are not replayed. Do not start the old `shutdown()` while a new
+   callback can run; bound finalization before reopening admission. A finalization
    failure is a warning on a successful replacement, not a reason
    to restart the old guest or repeat the command.
 
