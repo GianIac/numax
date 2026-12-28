@@ -17,6 +17,22 @@ description: Numax vision, architecture and principles.
 >
 > **Reference roadmap:** future work is tracked by release line and milestone in [Roadmap](/numax/roadmap/).
 
+## Contents
+
+- [1. Executive Summary](#1-executive-summary)
+- [2. Context](#2-context)
+- [3. Numax design principles](#3-numax-design-principles)
+- [4. Numax Overview](#4-numax-overview)
+- [5. System Architecture](#5-system-architecture)
+- [6. Programming Model](#6-programming-model)
+- [7. Test Suite](#7-test-suite)
+- [8. Use Cases](#8-use-cases)
+- [9. Where Numax stands](#9-where-numax-stands)
+- [10. Limitations](#10-limitations)
+- [11. Conclusions](#11-conclusions)
+- [Appendix A - Repository structure](#appendix-a---repository-structure)
+- [Appendix B - References](#appendix-b---references)
+
 ---
 
 ## 1. Executive Summary

@@ -13,6 +13,7 @@ the wire contract and future SDK bindings can stay consistent.
 
 ## Contents
 
+- [Remote Operation Callback](#remote-operation-callback)
 - [ABI Conventions](#abi-conventions)
 - [Error Codes](#error-codes)
 - [Limits](#limits)
@@ -23,6 +24,9 @@ the wire contract and future SDK bindings can stay consistent.
 - [System API](#system-api)
 - [Network API](#network-api)
 - [Logging API](#logging-api)
+- [Full Example](#full-example)
+- [Reactive timer and network ABI](#reactive-timer-and-network-abi)
+- [Reactive HTTP ABI](#reactive-http-abi)
 - [Roadmap](#roadmap)
 
 ---
