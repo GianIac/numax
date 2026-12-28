@@ -105,19 +105,30 @@ fn management_request(
     content_type: Option<&str>,
     body: &[u8],
 ) -> String {
-    let mut stream = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1))
-        .expect("connect to management API");
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
-        .unwrap();
     let authorization = authorization
         .map(|value| format!("Authorization: {value}\r\n"))
         .unwrap_or_default();
     let content_type = content_type
         .map(|value| format!("Content-Type: {value}\r\n"))
         .unwrap_or_default();
+    http_request(
+        addr,
+        method,
+        path,
+        &format!("{authorization}{content_type}"),
+        body,
+    )
+}
+
+#[cfg(any(unix, windows))]
+fn http_request(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &[u8]) -> String {
+    let timeout = std::time::Duration::from_secs(3);
+    let mut stream = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1))
+        .expect("connect to HTTP listener");
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
     let mut request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{authorization}{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
     .into_bytes();
@@ -126,7 +137,7 @@ fn management_request(
 
     let mut response = Vec::new();
     stream.read_to_end(&mut response).unwrap();
-    String::from_utf8(response).expect("management response should be UTF-8 in this test")
+    String::from_utf8(response).expect("HTTP response should be UTF-8 in this test")
 }
 
 #[cfg(any(unix, windows))]
@@ -306,33 +317,20 @@ fn reactive_reload_replaces_guest_at_the_same_address() {
         );
         (node, log_path)
     };
-    let address = |node: &mut NodeGuard, log: &Path, message: &str, field: &str| -> SocketAddr {
-        wait_for_node_log(node, log, &format!("\"message\":\"{message}\""));
-        std::fs::read_to_string(log)
-            .unwrap()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|entry| entry["fields"]["message"] == message)
-            .unwrap()["fields"][field]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap()
-    };
     let (mut node, log_path) = spawn(
         "node",
         &old,
         &["--reload-socket".as_ref(), socket.as_os_str()],
     );
     wait_for_node_log(&mut node, &log_path, "reactive reload socket listening");
-    let addr = address(
+    let addr = logged_address(
         &mut node,
         &log_path,
         "application HTTP listening",
         "address",
     );
-    let transport = address(&mut node, &log_path, "listening", "addr").to_string();
-    let metrics = address(
+    let transport = logged_address(&mut node, &log_path, "listening", "addr").to_string();
+    let metrics = logged_address(
         &mut node,
         &log_path,
         "observability endpoint started",
@@ -343,13 +341,13 @@ fn reactive_reload_replaces_guest_at_the_same_address() {
         &replacement,
         &["--peer".as_ref(), transport.as_ref()],
     );
-    let peer_addr = address(
+    let peer_addr = logged_address(
         &mut peer,
         &peer_log,
         "application HTTP listening",
         "address",
     );
-    let peer_metrics = address(
+    let peer_metrics = logged_address(
         &mut peer,
         &peer_log,
         "observability endpoint started",
@@ -857,6 +855,300 @@ fn wait_for_node_log(node: &mut NodeGuard, log_path: &Path, marker: &str) {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+#[cfg(any(unix, windows))]
+fn logged_address(node: &mut NodeGuard, log: &Path, message: &str, field: &str) -> SocketAddr {
+    wait_for_node_log(node, log, &format!("\"message\":\"{message}\""));
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|entry| entry["fields"]["message"] == message)
+        .unwrap()["fields"][field]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+#[ignore = "requires both compiled examples/collaborative_todo WASM builds"]
+fn collaborative_todo_converges_during_three_node_reload() {
+    use std::collections::BTreeMap;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+
+    let v1 = workspace_root().join(
+        "examples/collaborative_todo/target/wasm32-unknown-unknown/release/collaborative_todo.wasm",
+    );
+    let v2 = workspace_root().join(
+        "target/collaborative-todo-v2/wasm32-unknown-unknown/release/collaborative_todo.wasm",
+    );
+    for artifact in [&v1, &v2] {
+        assert!(artifact.is_file(), "build {} first", artifact.display());
+    }
+    #[cfg(target_os = "macos")]
+    let directory = PathBuf::from("/private/tmp").join(temp_path("nx-todo").file_name().unwrap());
+    #[cfg(not(target_os = "macos"))]
+    let directory = temp_path("nx-todo");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+    }
+    #[cfg(windows)]
+    std::fs::create_dir(&directory).unwrap();
+    let directory = directory.canonicalize().unwrap();
+    #[cfg(unix)]
+    let socket = directory.join("reload.sock");
+    #[cfg(windows)]
+    let socket = PathBuf::from(format!(
+        r"\\.\pipe\nx-todo-{}-{}",
+        std::process::id(),
+        directory.file_name().unwrap().to_string_lossy()
+    ));
+    let mut nodes = Vec::new();
+    let mut transport: Vec<SocketAddr> = Vec::new();
+    for index in 0..3 {
+        let log_path = directory.join(format!("{index}.log"));
+        let log = std::fs::File::create(&log_path).unwrap();
+        let mut command = Command::new(nx_bin());
+        command
+            .args([
+                "run",
+                "--serve-http",
+                "--http-listen",
+                "127.0.0.1:0",
+                "--listen",
+                "127.0.0.1:0",
+                "--observability-listen",
+                "127.0.0.1:0",
+                "--log-format",
+                "json",
+            ])
+            .arg("--datastore-path")
+            .arg(directory.join(format!("{index}-db")));
+        for peer in &transport {
+            command.arg("--peer").arg(peer.to_string());
+        }
+        if index == 0 {
+            command.arg("--reload-socket").arg(&socket);
+        }
+        let mut node = NodeGuard(
+            command
+                .arg(&v1)
+                .env("RUST_LOG", "info")
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+        );
+        transport.push(logged_address(&mut node, &log_path, "listening", "addr"));
+        let app = logged_address(
+            &mut node,
+            &log_path,
+            "application HTTP listening",
+            "address",
+        );
+        let metrics = logged_address(
+            &mut node,
+            &log_path,
+            "observability endpoint started",
+            "addr",
+        );
+        if index == 0 {
+            wait_for_node_log(&mut node, &log_path, "reactive reload socket listening");
+        }
+        nodes.push((node, log_path, app, metrics));
+    }
+    let get = |addr, path| {
+        let response = http_request(addr, "GET", path, "", &[]);
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        response_body(&response).to_owned()
+    };
+    let observations = || {
+        nodes
+            .iter()
+            .map(|(_, log, _, metrics)| {
+                let body = get(*metrics, "/metrics");
+                let counters = [
+                    "numax_peers_connected",
+                    "numax_peer_connects_total",
+                    "numax_peer_disconnects_total",
+                ]
+                .map(|name| {
+                    body.lines()
+                        .find_map(|line| {
+                            let (metric, value) = line.split_once(' ')?;
+                            (metric == name).then(|| value.parse::<usize>().unwrap())
+                        })
+                        .unwrap_or_else(|| panic!("missing metric {name}"))
+                });
+                let log = std::fs::read_to_string(log).unwrap();
+                let handshakes = ["handshake complete", "incoming peer connected"]
+                    .map(|marker| log.matches(&format!("\"message\":\"{marker}\"")).count());
+                (counters, handshakes)
+            })
+            .collect::<Vec<_>>()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let before = loop {
+        let snapshot = observations();
+        if snapshot
+            .iter()
+            .all(|(counts, handshakes)| counts[0] == 2 && handshakes.iter().sum::<usize>() >= 2)
+        {
+            break snapshot;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mesh did not become healthy: {snapshot:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    for (_, _, app, _) in &nodes {
+        assert!(get(*app, "/").contains("data-build=\"v1\""));
+        assert!(get(*app, "/todos").is_empty());
+    }
+
+    let (startup, ready) = mpsc::channel();
+    let finished = AtomicBool::new(false);
+    let (started, ended, writes) = std::thread::scope(|scope| {
+        let writers: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .map(|(index, &(_, _, app, _))| {
+                let startup = startup.clone();
+                let finished = &finished;
+                scope.spawn(move || {
+                    let mut writes = Vec::new();
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    for sequence in 0.. {
+                        let title = format!("node-{index} todo-{sequence}");
+                        let response = http_request(
+                            app,
+                            "POST",
+                            "/todos",
+                            "x-numax-demo: 1\r\n",
+                            title.as_bytes(),
+                        );
+                        let end = Instant::now();
+                        if response.starts_with("HTTP/1.1 201 ") {
+                            let id = response_body(&response).to_owned();
+                            assert!(
+                                id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                                "{response}"
+                            );
+                            writes.push((end, id, title));
+                        } else {
+                            assert!(
+                                index == 0
+                                    && sequence != 0
+                                    && response.starts_with("HTTP/1.1 503 "),
+                                "node {index}: {response}"
+                            );
+                        }
+                        if sequence == 0 {
+                            startup.send(()).unwrap();
+                        }
+                        if finished.load(Ordering::Acquire) {
+                            break;
+                        }
+                        assert!(Instant::now() < deadline, "reload did not finish");
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    writes
+                })
+            })
+            .collect();
+        drop(startup);
+        for _ in 0..3 {
+            if let Err(error) = ready.recv_timeout(Duration::from_secs(5)) {
+                finished.store(true, Ordering::Release);
+                panic!("writers did not start: {error}");
+            }
+        }
+        let started = Instant::now();
+        let output = Command::new(nx_bin())
+            .arg("reload")
+            .arg("--socket")
+            .arg(&socket)
+            .arg(&v2)
+            .output();
+        let ended = Instant::now();
+        finished.store(true, Ordering::Release);
+        assert_success(&output.unwrap(), "reload collaborative todo");
+        (
+            started,
+            ended,
+            writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap())
+                .collect::<Vec<_>>(),
+        )
+    });
+    let mut expected = BTreeMap::new();
+    for (index, writes) in writes.into_iter().enumerate() {
+        assert!(!writes.is_empty(), "no confirmed writes on node {index}");
+        if index != 0 {
+            assert!(
+                writes
+                    .iter()
+                    .any(|(confirmed, _, _)| { started < *confirmed && *confirmed < ended }),
+                "no confirmed write overlapped the reload on node {index}"
+            );
+        }
+        for (_, id, title) in writes {
+            assert!(
+                expected.insert(id, title).is_none(),
+                "duplicate confirmed ID"
+            );
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (index, (_, _, app, _)) in nodes.iter().enumerate() {
+        let build = if index == 0 { "v2" } else { "v1" };
+        assert!(get(*app, "/").contains(&format!("data-build=\"{build}\"")));
+        loop {
+            let received: BTreeMap<_, _> = get(*app, "/todos")
+                .lines()
+                .map(|line| {
+                    let (id, title) = line.split_once('\t').unwrap();
+                    (id.to_owned(), title.to_owned())
+                })
+                .collect();
+            if expected
+                .iter()
+                .all(|(id, title)| received.get(id) == Some(title))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node {index} is missing confirmed creations: expected {expected:?}, received {received:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert_eq!(
+        observations(),
+        before,
+        "peer connectivity changed during the run"
+    );
+    eprintln!(
+        "{} confirmed todos converged on all 3 nodes; connection and handshake counts unchanged",
+        expected.len()
+    );
+    drop(nodes);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[cfg(unix)]

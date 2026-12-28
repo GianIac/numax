@@ -277,10 +277,10 @@ HTTP requests may be briefly unavailable during reload.
       The same URL must serve the new build and still show the existing todos.
 
 **Release criteria**:
-- [ ] During concurrent edits on a healthy three-node cluster, reload one guest.
+- [x] During concurrent edits on a healthy three-node cluster, reload one guest.
       Verify that the reload caused no peer disconnect or new handshake, and
       that every node contains all confirmed todo creations after convergence.
-- [ ] Attempt to reload an invalid artifact: the command fails and the old build
+- [x] Attempt to reload an invalid artifact: the command fails and the old build
       still answers. Then load a valid artifact: the new build answers at the
       same address. Verify that a request spanning the switch is not run twice.
 - [ ] For the demo, measure edit-to-visible latency on the other two devices,
