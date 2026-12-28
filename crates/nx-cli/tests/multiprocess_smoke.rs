@@ -215,6 +215,127 @@ fn restart_and_print_counter(nx: &Path, wasm: &Path, data_dir: &Path, label: &st
 
 #[cfg(unix)]
 #[test]
+fn reactive_http_interrupt_during_init_never_opens_listener() {
+    let directory = temp_path("reactive-http-init");
+    std::fs::create_dir(&directory).unwrap();
+    let guest = directory.join("guest.wat");
+    std::fs::write(
+        &guest,
+        br#"(module
+            (import "nx" "host_log" (func $log (param i32 i32)))
+            (memory (export "memory") 1) (data (i32.const 0) "starting")
+            (func (export "init") (call $log (i32.const 0) (i32.const 8)) (loop br 0))
+            (func (export "shutdown") unreachable)
+            (func (export "on_request") (param i32)))"#,
+    )
+    .unwrap();
+    let addr = free_addr();
+    let log_path = directory.join("node.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut node = NodeGuard(
+        Command::new(nx_bin())
+            .args([
+                "run",
+                "--reactive",
+                "--grant",
+                "network.serve",
+                "--http-listen",
+                &addr,
+            ])
+            .arg(guest)
+            .arg("--datastore-path")
+            .arg(directory.join("db"))
+            .env("RUST_LOG", "info")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_node_log(&mut node, &log_path, "[guest] starting");
+    let reserved = TcpListener::bind(addr).expect("listener exposed before init completed");
+    send_signal(node.0.id(), "INT");
+    assert!(wait_for_http_node_exit(&mut node).success());
+    drop(reserved);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn reactive_http_serves_guest_not_management_and_releases_listener() {
+    let directory = temp_path("reactive-http");
+    std::fs::create_dir(&directory).unwrap();
+    let guest = directory.join("guest.wat");
+    std::fs::write(
+        &guest,
+        br#"(module
+            (import "nx" "http_respond" (func $reply (param i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "\01\c8\00\00\00\05\00\00\00guest")
+            (func (export "init")) (func (export "shutdown"))
+            (func (export "on_request") (param i32)
+                (drop (call $reply (i32.const 0) (i32.const 14)))))"#,
+    )
+    .unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = occupied.local_addr().unwrap();
+    let mut command = Command::new(nx_bin());
+    command
+        .args([
+            "run",
+            "--reactive",
+            "--grant",
+            "network.serve",
+            "--http-listen",
+        ])
+        .arg(addr.to_string())
+        .arg(&guest)
+        .arg("--datastore-path")
+        .arg(directory.join("db"));
+    let errors = directory.join("bind.log");
+    let mut failed = NodeGuard(
+        command
+            .stderr(std::fs::File::create(&errors).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(!wait_for_http_node_exit(&mut failed).success());
+    assert!(
+        std::fs::read_to_string(errors)
+            .unwrap()
+            .contains("cannot bind application HTTP")
+    );
+    drop(occupied);
+
+    let mut node = NodeGuard(command.stderr(Stdio::inherit()).spawn().unwrap());
+    assert_eq!(response_body(&wait_for_http(addr, None)), "guest");
+    let response = management_request(addr, "POST", "/api/v1/modules", None, None, b"");
+    assert_eq!(response_body(&response), "guest");
+    let mut pending = TcpStream::connect(addr).unwrap();
+    pending.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+    send_signal(node.0.id(), "TERM");
+    assert!(wait_for_http_node_exit(&mut node).success());
+    drop(pending);
+    TcpListener::bind(addr).expect("HTTP listener must be released");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+fn wait_for_http_node_exit(node: &mut NodeGuard) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(status) = node.0.try_wait().unwrap() {
+            return status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "HTTP shutdown timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn reactive_guest_without_sync_stops_on_sigint() {
     let directory = temp_path("reactive-sigint");
     std::fs::create_dir(&directory).unwrap();

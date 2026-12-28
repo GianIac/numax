@@ -3,12 +3,13 @@ mod config;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{
     Arg, Args, ColorChoice, Command, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
@@ -16,8 +17,11 @@ use clap::{
 use clap_complete::{Shell, generate};
 use config::*;
 use nx_api::ManagementServer;
+use nx_api::application::Application;
 use nx_core::SharedRuntimeControl;
-use nx_core::runtime::{DEFAULT_SHUTDOWN_TIMEOUT, Runtime, RuntimeConfig};
+use nx_core::runtime::{
+    DEFAULT_SHUTDOWN_TIMEOUT, Runtime, RuntimeConfig, wait_for_shutdown_signal,
+};
 use nx_core::sync_manager::{
     DEFAULT_MIGRATION_BATCH_BYTES, DEFAULT_MIGRATION_BATCH_SIZE, MigrationOptions,
     migrate_sync_schema_at_path,
@@ -218,6 +222,37 @@ fn cli_command(color_choice: ColorChoice) -> Command {
         .color(color_choice)
 }
 
+#[derive(Args, Debug)]
+struct HttpArgs {
+    /// Serve guest HTTP requests (requires --reactive; does not enable management).
+    #[arg(long, requires = "reactive", value_parser = ["network.serve"])]
+    grant: Option<String>,
+
+    /// Application HTTP address (default with --grant network.serve: 127.0.0.1:8080).
+    #[arg(long, requires = "grant", value_name = "IP:PORT")]
+    http_listen: Option<SocketAddr>,
+
+    /// Allow an explicitly configured non-loopback application HTTP address.
+    #[arg(long, requires_all = ["grant", "http_listen"])]
+    http_allow_non_loopback: bool,
+}
+
+impl HttpArgs {
+    fn listen_addr(&self) -> Result<Option<SocketAddr>> {
+        if self.grant.is_none() {
+            return Ok(None);
+        }
+        let addr = self
+            .http_listen
+            .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)));
+        anyhow::ensure!(
+            addr.ip().is_loopback() || self.http_allow_non_loopback,
+            "non-loopback --http-listen requires --http-allow-non-loopback"
+        );
+        Ok(Some(addr))
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "nx")]
 #[command(version)]
@@ -233,6 +268,9 @@ enum Cli {
         /// Keep a guest with init and shutdown exports alive until a shutdown signal.
         #[arg(long, conflicts_with_all = ["settle_for", "wait_before_run", "print_gcounter", "print_pncounter", "print_lww_register", "print_lww_map", "print_orset", "print_rga"])]
         reactive: bool,
+
+        #[command(flatten)]
+        http: HttpArgs,
 
         #[command(flatten)]
         node: NodeArgs,
@@ -469,6 +507,7 @@ async fn real_main(cli: Cli) -> Result<()> {
         Cli::Run {
             module,
             reactive,
+            http,
             node,
             settle_for,
             wait_before_run,
@@ -479,6 +518,7 @@ async fn real_main(cli: Cli) -> Result<()> {
             print_orset,
             print_rga,
         } => {
+            let http_addr = http.listen_addr()?;
             check_module_path(&module)?;
             let resolved = resolve_node_args(node)?;
             let effective = resolved.effective;
@@ -512,6 +552,24 @@ async fn real_main(cli: Cli) -> Result<()> {
             let run_result: Result<()> = async {
                 rt.start_observability().await?;
                 rt.start_sync().await?;
+                if let Some(addr) = http_addr {
+                    let shutdown = wait_for_shutdown_signal();
+                    tokio::pin!(shutdown);
+                    let guest = tokio::select! {
+                        biased;
+                        _ = &mut shutdown => return Ok(()),
+                        guest = rt.start_http_guest(&bytes) => guest?,
+                    };
+                    let listener =
+                        tokio::net::TcpListener::bind(addr).await.with_context(|| {
+                            format!("cannot bind application HTTP listener at {addr}")
+                        })?;
+                    info!(address = %listener.local_addr()?, "application HTTP listening");
+                    return Application::new(guest)
+                        .serve_until(listener, shutdown)
+                        .await
+                        .context("application HTTP server failed");
+                }
                 if reactive {
                     return rt.run_reactive(&bytes).await;
                 }
@@ -1864,6 +1922,46 @@ mod tests {
                 .unwrap_err();
             let plain = plain_error.render().to_string();
             assert!(!plain.contains("\u{1b}["), "help output: {plain}");
+        }
+
+        #[test]
+        fn http_grant_requires_explicit_reactive_serving() {
+            let parse = |args: &[&str]| {
+                let Cli::Run { http, .. } = Cli::try_parse_from(
+                    ["nx", "run", "app.wasm"]
+                        .into_iter()
+                        .chain(args.iter().copied()),
+                )?
+                else {
+                    unreachable!()
+                };
+                http.listen_addr()
+            };
+            assert_eq!(parse(&["--reactive"]).unwrap(), None);
+            assert!(parse(&["--grant", "network.serve"]).is_err());
+            assert!(parse(&["--reactive", "--grant", "network.other"]).is_err());
+            assert!(parse(&["--reactive", "--http-listen", "127.0.0.1:8080"]).is_err());
+            assert!(parse(&["--reactive", "--http-allow-non-loopback"]).is_err());
+            let grant = ["--reactive", "--grant", "network.serve"];
+            assert_eq!(
+                parse(&grant).unwrap(),
+                Some("127.0.0.1:8080".parse().unwrap())
+            );
+            for addr in ["127.0.0.2:8000", "[::1]:8000"] {
+                let args = [&grant[..], &["--http-listen", addr]].concat();
+                assert_eq!(parse(&args).unwrap(), Some(addr.parse().unwrap()));
+            }
+            for addr in ["0.0.0.0:80", "[::]:80", "192.0.2.1:80", "[2001:db8::1]:80"] {
+                let mut args = [&grant[..], &["--http-listen", addr]].concat();
+                assert!(
+                    parse(&args)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("--http-allow-non-loopback")
+                );
+                args.push("--http-allow-non-loopback");
+                assert_eq!(parse(&args).unwrap(), Some(addr.parse().unwrap()));
+            }
         }
 
         #[test]

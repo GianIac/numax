@@ -1,15 +1,17 @@
 use axum::http::{HeaderName, Method, StatusCode, uri::Authority};
 use nx_core::runtime::http::{self, Admission, Dispatcher, Reply};
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     sync::Semaphore,
+    task::JoinSet,
     time::{Instant, timeout, timeout_at},
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const RAW_HEAD: usize = 32768;
+const CONNECTIONS: usize = 128;
 
 pub struct Application {
     guest: Dispatcher,
@@ -20,8 +22,46 @@ impl Application {
     pub fn new(guest: Dispatcher) -> Self {
         Self {
             guest,
-            connections: Semaphore::new(128),
+            connections: Semaphore::new(CONNECTIONS),
         }
+    }
+
+    /// Serve only guest traffic. Stop accepting and cancel socket I/O before guest shutdown.
+    pub async fn serve_until(self, listener: TcpListener, shutdown: impl Future) -> io::Result<()> {
+        let app = Arc::new(self);
+        let mut connections = JoinSet::new();
+        tokio::pin!(shutdown);
+        let result = loop {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => break Ok(()),
+                Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                    if let Err(error) = joined {
+                        break Err(io::Error::other(error));
+                    }
+                }
+                accepted = listener.accept() => {
+                    let (socket, _) = match accepted {
+                        Ok(pair) => pair,
+                        Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => continue,
+                        Err(error) => break Err(error),
+                    };
+                    if connections.len() == CONNECTIONS {
+                        tracing::debug!("application HTTP connection limit reached");
+                        continue;
+                    }
+                    let app = Arc::clone(&app);
+                    connections.spawn(async move {
+                        if let Err(error) = app.serve_connection(socket).await {
+                            tracing::debug!(%error, "application HTTP connection failed");
+                        }
+                    });
+                }
+            }
+        };
+        drop(listener);
+        connections.shutdown().await;
+        result
     }
 
     pub async fn serve_connection(&self, socket: TcpStream) -> io::Result<()> {

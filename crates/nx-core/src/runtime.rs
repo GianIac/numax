@@ -690,7 +690,7 @@ fn load_or_create_node_id(store: &NxStore) -> Result<NodeId> {
 }
 
 #[cfg(unix)]
-async fn wait_for_shutdown_signal() -> ShutdownSignal {
+pub async fn wait_for_shutdown_signal() -> ShutdownSignal {
     use tokio::signal::unix::{SignalKind, signal};
 
     let mut sigint = match signal(SignalKind::interrupt()) {
@@ -727,7 +727,7 @@ async fn wait_for_shutdown_signal() -> ShutdownSignal {
 }
 
 #[cfg(not(unix))]
-async fn wait_for_shutdown_signal() -> ShutdownSignal {
+pub async fn wait_for_shutdown_signal() -> ShutdownSignal {
     if let Err(e) = tokio::signal::ctrl_c().await {
         tracing::warn!(error = %e, "failed to listen for Ctrl+C");
     }
