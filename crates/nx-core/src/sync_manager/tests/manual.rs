@@ -210,6 +210,7 @@ async fn manual_startup_retry_reuses_file_discovery_after_bind_failure() {
 async fn manual_activation_failure_rolls_back_listener_membership_and_preserves_receiver() {
     struct StopAtAnnouncement {
         access: StdMutex<Option<crate::sync_manager::candidates::CandidateAccess>>,
+        endpoint: std::sync::OnceLock<String>,
         discovery: crate::StaticDiscovery,
     }
     #[async_trait::async_trait]
@@ -223,19 +224,23 @@ async fn manual_activation_failure_rolls_back_listener_membership_and_preserves_
         async fn watch(&self) -> Result<crate::DiscoveryWatch, crate::DiscoveryError> {
             self.discovery.watch().await
         }
-        async fn announce(&self, _: &crate::PeerAnnouncement) -> Result<(), crate::DiscoveryError> {
+        async fn announce(
+            &self,
+            peer: &crate::PeerAnnouncement,
+        ) -> Result<(), crate::DiscoveryError> {
+            self.endpoint.set(peer.endpoint.clone()).unwrap();
             self.access.lock().unwrap().as_ref().unwrap().stop();
             Ok(())
         }
     }
     let provider = Arc::new(StopAtAnnouncement {
         access: StdMutex::new(None),
+        endpoint: std::sync::OnceLock::new(),
         discovery: crate::StaticDiscovery::new(Vec::new()),
     });
-    let address = free_addr();
     let mut manager = SyncManager::try_new_with_discovery(
         NodeId::new("activation-failure"),
-        SyncConfig::new().with_listen_addr(&address),
+        SyncConfig::new().with_listen_addr("127.0.0.1:0"),
         temp_store(),
         metrics(),
         vec![crate::DiscoveryProvider::new(
@@ -246,7 +251,12 @@ async fn manual_activation_failure_rolls_back_listener_membership_and_preserves_
     )
     .unwrap();
     *provider.access.lock().unwrap() = Some(manager.candidates.clone());
-    assert!(manager.start().await.is_err());
+    let error = manager.start().await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ControlError>(),
+        Some(&ControlError::ServiceUnavailable),
+        "unexpected startup failure: {error:#}"
+    );
     assert!(manager.node.is_none());
     assert!(manager.membership.is_none());
     assert!(manager.discovery_coordinator.is_none());
@@ -257,7 +267,9 @@ async fn manual_activation_failure_rolls_back_listener_membership_and_preserves_
     assert!(manager.anti_entropy_task.is_none());
     assert!(manager.op_rx.is_some());
     assert!(manager.membership_view.lock().unwrap().is_none());
-    let _released = std::net::TcpListener::bind(address).unwrap();
+    let address = provider.endpoint.get().expect("listener was not announced");
+    let _released = std::net::TcpListener::bind(address)
+        .unwrap_or_else(|error| panic!("rebind {address} after activation rollback: {error:?}"));
     manager.shutdown().await.unwrap();
 }
 

@@ -1,6 +1,28 @@
 use super::*;
 use crate::sync_manager::schema::ensure_sync_schema;
 
+pub(super) async fn reopen_local_store(
+    store: Arc<NxStore>,
+    directory: &std::path::Path,
+) -> Arc<NxStore> {
+    let lifetime = Arc::downgrade(&store);
+    assert_eq!(
+        Arc::strong_count(&store),
+        1,
+        "store still shared at restart"
+    );
+    drop(store);
+    assert_eq!(lifetime.strong_count(), 0);
+
+    // Dropping the last application handle does not guarantee the OS lock is free yet.
+    wait_for_store_file_release(directory).await.unwrap();
+    Arc::new(
+        NxStore::open(directory).unwrap_or_else(|error| {
+            panic!("reopen local store at {}: {error:?}", directory.display())
+        }),
+    )
+}
+
 pub(super) async fn wait_for_store_file_release(
     directory: &std::path::Path,
 ) -> std::io::Result<()> {

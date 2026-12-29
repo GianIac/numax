@@ -4476,6 +4476,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn simultaneous_dials_keep_one_canonical_connection_per_identity() {
+        check_simultaneous_dials(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn simultaneous_dials_reader_removes_duplicate_before_local_deduplication() {
+        check_simultaneous_dials(true).await;
+    }
+
+    async fn check_simultaneous_dials(reader_first: bool) {
         let mut node_a =
             Node::new(NodeConfig::new(NodeId::new("node-a"), "127.0.0.1:0").with_max_peers(2));
         let mut node_b =
@@ -4510,8 +4519,25 @@ mod tests {
 
         assert_eq!(node_a.connection_slots.available_permits(), 0);
         assert_eq!(node_b.connection_slots.available_permits(), 0);
-        assert_eq!(node_a.deduplicate_peer_connections().await, 1);
-        assert_eq!(node_b.deduplicate_peer_connections().await, 1);
+        if reader_first {
+            assert_eq!(node_a.deduplicate_peer_connections().await, 1);
+            timeout(Duration::from_secs(1), async {
+                while node_b.connected_peer_count().await != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("B's reader did not remove the closed transport");
+            assert_eq!(node_b.deduplicate_peer_connections().await, 0);
+        } else {
+            // Queue B's deduplication ahead of its reader on the FIFO peer lock.
+            let guard = node_b.peers.read().await;
+            let mut dedup = tokio_test::task::spawn(node_b.deduplicate_peer_connections());
+            assert!(dedup.poll().is_pending());
+            assert_eq!(node_a.deduplicate_peer_connections().await, 1);
+            drop(guard);
+            assert_eq!(dedup.await, 1);
+        }
 
         let peers_a = node_a.connected_peers().await;
         let peers_b = node_b.connected_peers().await;
@@ -4536,32 +4562,28 @@ mod tests {
         assert_eq!(node_a.connection_slots.available_permits(), 1);
         assert_eq!(node_b.connection_slots.available_permits(), 1);
 
-        let disconnected_a = std::iter::from_fn(|| events_a.try_recv().ok())
-            .filter(|event| {
-                matches!(
-                    event,
-                    NodeEvent::PeerDisconnected {
+        for (events, expected) in [(&mut events_a, "node-b"), (&mut events_b, "node-a")] {
+            timeout(Duration::from_secs(1), async {
+                loop {
+                    if let NodeEvent::PeerDisconnected {
                         node_id,
-                        peers_connected: 1,
+                        peers_connected,
                         ..
-                    } if node_id == &NodeId::new("node-b")
-                )
+                    } = events.recv().await.expect("node event stream closed")
+                    {
+                        assert_eq!(node_id, NodeId::new(expected));
+                        assert_eq!(peers_connected, 1);
+                        break;
+                    }
+                }
             })
-            .count();
-        let disconnected_b = std::iter::from_fn(|| events_b.try_recv().ok())
-            .filter(|event| {
-                matches!(
-                    event,
-                    NodeEvent::PeerDisconnected {
-                        node_id,
-                        peers_connected: 1,
-                        ..
-                    } if node_id == &NodeId::new("node-a")
-                )
-            })
-            .count();
-        assert_eq!(disconnected_a, 1);
-        assert_eq!(disconnected_b, 1);
+            .await
+            .expect("missing duplicate disconnect event");
+            assert!(
+                !std::iter::from_fn(|| events.try_recv().ok())
+                    .any(|event| matches!(event, NodeEvent::PeerDisconnected { .. }))
+            );
+        }
 
         node_a.shutdown().await;
         node_b.shutdown().await;
