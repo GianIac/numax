@@ -2088,7 +2088,7 @@ dependencies = [
 
 [[package]]
 name = "nx-api"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2111,7 +2111,7 @@ dependencies = [
 
 [[package]]
 name = "nx-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -2132,7 +2132,7 @@ dependencies = [
 
 [[package]]
 name = "nx-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2157,7 +2157,7 @@ dependencies = [
 
 [[package]]
 name = "nx-net"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "hex",
  "nx-sync",
@@ -2178,11 +2178,11 @@ dependencies = [
 
 [[package]]
 name = "nx-sdk"
-version = "0.1.7"
+version = "0.1.8"
 
 [[package]]
 name = "nx-store"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "sled",
  "tempfile",
@@ -2191,7 +2191,7 @@ dependencies = [
 
 [[package]]
 name = "nx-sync"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "proptest",
  "serde",

@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 increment = []
 
 [dependencies]
-nx-sdk = { version = "0.1.7", path = "../../crates/nx-sdk" }
+nx-sdk = { version = "0.1.8", path = "../../crates/nx-sdk" }
 
 [profile.release]
 lto = true
