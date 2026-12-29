@@ -138,7 +138,6 @@ fn validate_reload_exports(module: &Module, serving: bool) -> Result<()> {
     for (name, required, param, result) in [
         ("init", true, None, None),
         ("shutdown", true, None, None),
-        ("on_request", serving, Some(ValType::I32), None),
         (
             "on_remote_op",
             has("nx_remote_op_key"),
@@ -177,7 +176,10 @@ fn validate_reload_exports(module: &Module, serving: bool) -> Result<()> {
             None,
             Some(ValType::I64),
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(serving.then_some(("on_request", true, Some(ValType::I32), None)))
+    {
         let export = module.get_export(name);
         if export.is_none() && !required {
             continue;
@@ -190,7 +192,7 @@ fn validate_reload_exports(module: &Module, serving: bool) -> Result<()> {
             "invalid signature for {name}"
         );
     }
-    if serving || has("on_request") || has("on_remote_op") || has("on_message") {
+    if serving || has("on_remote_op") || has("on_message") {
         ensure!(
             matches!(module.get_export("memory"), Some(ExternType::Memory(memory)) if !memory.is_64() && !memory.is_shared()),
             "missing or invalid wasm32 memory export"
@@ -318,14 +320,14 @@ impl Runtime {
         let callback = RemoteCallback::resolve(&instance, &mut store).await?;
         let timer = GuestTimer::resolve(&instance, &mut store).await?;
         let network = network::Callbacks::resolve(&instance, &mut store).await?;
-        let request = if serving || instance.get_export(&mut store, "on_request").is_some() {
+        let request = if serving {
             instance
                 .get_memory(&mut store, "memory")
                 .context("missing HTTP memory")?;
             let function = instance
                 .get_typed_func::<u32, ()>(&mut store, "on_request")
                 .map_err(|error| anyhow::anyhow!("expected on_request: (i32) -> (): {error}"))?;
-            serving.then_some(function)
+            Some(function)
         } else {
             None
         };
@@ -1017,6 +1019,17 @@ mod tests {
             assert!(body[0] as usize >= (index + 1).min(3));
         }
         assert!(admit(now + STARTUP_TIMEOUT).is_ok());
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_http_guest_ignores_legacy_on_request_at_start_and_reload() {
+        let (_directory, mut runtime) = runtime();
+        let legacy = br#"(module (func (export "init")) (func (export "shutdown"))
+            (func (export "on_request") (result i64) i64.const 42))"#;
+        runtime.start_reactive_guest(legacy).await.unwrap();
+        let warning = runtime.reload_reactive_guest(legacy).await.unwrap();
+        assert!(warning.is_none());
         runtime.shutdown().await.unwrap();
     }
 
