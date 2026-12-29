@@ -99,6 +99,15 @@ create, observe and refresh steps. Run `nx reload` **on A**, using its local
 endpoint and the V2 artifact. The LAN procedure is separate from the loopback
 check and does not establish an edit-to-visible latency result.
 
+## Edit-to-visible latency
+
+Time from submission on A to the UI update on B and C, measured on one host.
+
+| Receiver | Measured | Missing | p50 | p95 | p99 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| B | 100 | 0 | 151.4 ms | 266.0 ms | 274.3 ms | 277.6 ms |
+| C | 100 | 0 | 144.8 ms | 264.4 ms | 273.2 ms | 278.3 ms |
+
 ## What replicates
 
 Both builds read and write the same LWW-Map (`collaborative-todo:items`) through
