@@ -26,7 +26,9 @@ before the runtime stops the guest. A client may lose its reply.
 reactive execution; a valid `on_request` export is required. The default bind address is
 loopback. An external bind also requires explicit operator opt-in. Invalid
 serving configuration fails startup without exposing a listener. Exporting
-the callback alone does not open a socket.
+the callback alone does not open a socket. Without HTTP serving, startup and
+reload ignore `on_request`: older reactive guests can use that name with a
+different signature without having to export memory for HTTP.
 
 The application listener has no management routes. Even `/api/v1/modules`
 is an application path on this listener. The grant confers no authority to
@@ -113,6 +115,8 @@ the boundary.
 for inaccessible memory or absent callback data. Reads do not consume the
 request. Existing peer and message callbacks keep their own payload formats.
 
+`host_capabilities` lists `http_respond` even when serving is disabled.
+This indicates runtime support, not a `network.serve` grant.
 `http_respond` is valid only inside `on_request`. It returns `0` on success
 and `-3` outside that scope or on invalid input. A failed or second submission
 inside the callback invalidates the entire response. A normal return requires
