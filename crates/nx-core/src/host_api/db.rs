@@ -1,7 +1,7 @@
 use anyhow::Result;
 use wasmtime::{Caller, Linker, Memory};
 
-use crate::runtime::HostState;
+use crate::{peer_io::StorageExecutor, runtime::HostState};
 
 const ERR_NOT_FOUND: i32 = -1;
 const ERR_BUF_TOO_SMALL: i32 = -2;
@@ -156,7 +156,28 @@ fn validate_page_request(api_name: &str, limit: u32, out_cap: u32) -> std::resul
     Ok(())
 }
 
-fn db_get_impl(
+fn run_kv<T: Send + 'static>(
+    state: &HostState,
+    work: impl FnOnce(&nx_store::Store) -> Result<T, nx_store::StoreError> + Send + 'static,
+) -> impl Future<Output = Result<T>> + Send + 'static {
+    let slot = state.kv_slot.clone();
+    let store = state.store.clone();
+    async move {
+        let permit = slot.acquire_owned().await?;
+        StorageExecutor::Blocking
+            .execute(move || {
+                // Keep the slot until storage returns, even if Wasmtime drops the caller.
+                let _permit = permit;
+                // The original waiter may no longer be there to report a late failure.
+                Ok(work(&store).inspect_err(|error| {
+                    tracing::warn!(%error, "guest KV operation failed");
+                })?)
+            })
+            .await
+    }
+}
+
+async fn db_get_impl(
     mut caller: Caller<'_, HostState>,
     key_ptr: u32,
     key_len: u32,
@@ -181,7 +202,7 @@ fn db_get_impl(
         Err(code) => return code,
     };
 
-    let value = match caller.data().store.get(&key) {
+    let value = match run_kv(caller.data(), move |store| store.get(&key)).await {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[nx-core] db_get: store error: {e}");
@@ -205,7 +226,7 @@ fn db_get_impl(
     value.len() as i32
 }
 
-fn db_set_impl(
+async fn db_set_impl(
     mut caller: Caller<'_, HostState>,
     key_ptr: u32,
     key_len: u32,
@@ -238,7 +259,7 @@ fn db_set_impl(
         }
     };
 
-    if let Err(e) = caller.data().store.set(&key, &val) {
+    if let Err(e) = run_kv(caller.data(), move |store| store.set(&key, &val)).await {
         eprintln!("[nx-core] db_set: store error: {e}");
         return ERR_INTERNAL;
     }
@@ -246,7 +267,7 @@ fn db_set_impl(
     0
 }
 
-fn db_delete_impl(mut caller: Caller<'_, HostState>, key_ptr: u32, key_len: u32) -> i32 {
+async fn db_delete_impl(mut caller: Caller<'_, HostState>, key_ptr: u32, key_len: u32) -> i32 {
     let memory = match get_memory(&mut caller) {
         Some(m) => m,
         None => {
@@ -260,7 +281,7 @@ fn db_delete_impl(mut caller: Caller<'_, HostState>, key_ptr: u32, key_len: u32)
         Err(code) => return code,
     };
 
-    if let Err(e) = caller.data().store.delete(&key) {
+    if let Err(e) = run_kv(caller.data(), move |store| store.delete(&key)).await {
         eprintln!("[nx-core] db_delete: store error: {e}");
         return ERR_INTERNAL;
     }
@@ -268,7 +289,7 @@ fn db_delete_impl(mut caller: Caller<'_, HostState>, key_ptr: u32, key_len: u32)
     0
 }
 
-fn db_exists_impl(mut caller: Caller<'_, HostState>, key_ptr: u32, key_len: u32) -> i32 {
+async fn db_exists_impl(mut caller: Caller<'_, HostState>, key_ptr: u32, key_len: u32) -> i32 {
     let memory = match get_memory(&mut caller) {
         Some(m) => m,
         None => {
@@ -282,7 +303,7 @@ fn db_exists_impl(mut caller: Caller<'_, HostState>, key_ptr: u32, key_len: u32)
         Err(code) => return code,
     };
 
-    match caller.data().store.exists(&key) {
+    match run_kv(caller.data(), move |store| store.exists(&key)).await {
         Ok(true) => 1,
         Ok(false) => 0,
         Err(e) => {
@@ -292,7 +313,7 @@ fn db_exists_impl(mut caller: Caller<'_, HostState>, key_ptr: u32, key_len: u32)
     }
 }
 
-fn db_scan_impl(
+async fn db_scan_impl(
     mut caller: Caller<'_, HostState>,
     prefix_ptr: u32,
     prefix_len: u32,
@@ -318,22 +339,24 @@ fn db_scan_impl(
         Err(code) => return code,
     };
 
-    let rows = match caller.data().store.scan_prefix_page(
-        &prefix,
-        cursor,
-        limit,
-        Some(crate::host_api::crdt::RESERVED_PREFIX.as_bytes()),
-    ) {
-        Ok(rows) => rows,
+    let encoded = match run_kv(caller.data(), move |store| {
+        store
+            .scan_prefix_page(
+                &prefix,
+                cursor,
+                limit,
+                Some(crate::host_api::crdt::RESERVED_PREFIX.as_bytes()),
+            )
+            .map(|rows| encode_scan_rows(&rows))
+    })
+    .await
+    {
+        Ok(Ok(encoded)) => encoded,
+        Ok(Err(code)) => return code,
         Err(e) => {
             eprintln!("[nx-core] db_scan: store error: {e}");
             return ERR_INTERNAL;
         }
-    };
-
-    let encoded = match encode_scan_rows(&rows) {
-        Ok(encoded) => encoded,
-        Err(code) => return code,
     };
 
     if encoded.len() > out_cap as usize {
@@ -348,7 +371,7 @@ fn db_scan_impl(
     encoded.len() as i32
 }
 
-fn db_scan_after_impl(mut caller: Caller<'_, HostState>, req: KeyCursorPageRequest) -> i32 {
+async fn db_scan_after_impl(mut caller: Caller<'_, HostState>, req: KeyCursorPageRequest) -> i32 {
     let memory = match get_memory(&mut caller) {
         Some(m) => m,
         None => {
@@ -383,22 +406,24 @@ fn db_scan_after_impl(mut caller: Caller<'_, HostState>, req: KeyCursorPageReque
         Err(code) => return code,
     };
 
-    let rows = match caller.data().store.scan_prefix_page_after(
-        &prefix,
-        start_after.as_deref(),
-        req.limit,
-        Some(crate::host_api::crdt::RESERVED_PREFIX.as_bytes()),
-    ) {
-        Ok(rows) => rows,
+    let encoded = match run_kv(caller.data(), move |store| {
+        store
+            .scan_prefix_page_after(
+                &prefix,
+                start_after.as_deref(),
+                req.limit,
+                Some(crate::host_api::crdt::RESERVED_PREFIX.as_bytes()),
+            )
+            .map(|rows| encode_scan_rows(&rows))
+    })
+    .await
+    {
+        Ok(Ok(encoded)) => encoded,
+        Ok(Err(code)) => return code,
         Err(e) => {
             eprintln!("[nx-core] db_scan_after: store error: {e}");
             return ERR_INTERNAL;
         }
-    };
-
-    let encoded = match encode_scan_rows(&rows) {
-        Ok(encoded) => encoded,
-        Err(code) => return code,
     };
 
     if encoded.len() > req.out_cap as usize {
@@ -413,7 +438,7 @@ fn db_scan_after_impl(mut caller: Caller<'_, HostState>, req: KeyCursorPageReque
     encoded.len() as i32
 }
 
-fn db_keys_impl(
+async fn db_keys_impl(
     mut caller: Caller<'_, HostState>,
     prefix_ptr: u32,
     prefix_len: u32,
@@ -439,22 +464,24 @@ fn db_keys_impl(
         Err(code) => return code,
     };
 
-    let keys = match caller.data().store.keys_prefix_page(
-        &prefix,
-        cursor,
-        limit,
-        Some(crate::host_api::crdt::RESERVED_PREFIX.as_bytes()),
-    ) {
-        Ok(keys) => keys,
+    let encoded = match run_kv(caller.data(), move |store| {
+        store
+            .keys_prefix_page(
+                &prefix,
+                cursor,
+                limit,
+                Some(crate::host_api::crdt::RESERVED_PREFIX.as_bytes()),
+            )
+            .map(|keys| encode_keys(&keys))
+    })
+    .await
+    {
+        Ok(Ok(encoded)) => encoded,
+        Ok(Err(code)) => return code,
         Err(e) => {
             eprintln!("[nx-core] db_keys: store error: {e}");
             return ERR_INTERNAL;
         }
-    };
-
-    let encoded = match encode_keys(&keys) {
-        Ok(encoded) => encoded,
-        Err(code) => return code,
     };
 
     if encoded.len() > out_cap as usize {
@@ -469,7 +496,7 @@ fn db_keys_impl(
     encoded.len() as i32
 }
 
-fn db_keys_after_impl(mut caller: Caller<'_, HostState>, req: KeyCursorPageRequest) -> i32 {
+async fn db_keys_after_impl(mut caller: Caller<'_, HostState>, req: KeyCursorPageRequest) -> i32 {
     let memory = match get_memory(&mut caller) {
         Some(m) => m,
         None => {
@@ -504,22 +531,24 @@ fn db_keys_after_impl(mut caller: Caller<'_, HostState>, req: KeyCursorPageReque
         Err(code) => return code,
     };
 
-    let keys = match caller.data().store.keys_prefix_page_after(
-        &prefix,
-        start_after.as_deref(),
-        req.limit,
-        Some(crate::host_api::crdt::RESERVED_PREFIX.as_bytes()),
-    ) {
-        Ok(keys) => keys,
+    let encoded = match run_kv(caller.data(), move |store| {
+        store
+            .keys_prefix_page_after(
+                &prefix,
+                start_after.as_deref(),
+                req.limit,
+                Some(crate::host_api::crdt::RESERVED_PREFIX.as_bytes()),
+            )
+            .map(|keys| encode_keys(&keys))
+    })
+    .await
+    {
+        Ok(Ok(encoded)) => encoded,
+        Ok(Err(code)) => return code,
         Err(e) => {
             eprintln!("[nx-core] db_keys_after: store error: {e}");
             return ERR_INTERNAL;
         }
-    };
-
-    let encoded = match encode_keys(&keys) {
-        Ok(encoded) => encoded,
-        Err(code) => return code,
     };
 
     if encoded.len() > req.out_cap as usize {
@@ -536,83 +565,51 @@ fn db_keys_after_impl(mut caller: Caller<'_, HostState>, req: KeyCursorPageReque
 
 pub fn add_to_linker(linker: &mut Linker<HostState>) -> Result<()> {
     // ABI CANONICA: solo db_*
-    linker.func_wrap(
+    linker.func_wrap_async(
         "nx",
         "db_get",
-        |caller: Caller<'_, HostState>,
-         key_ptr: u32,
-         key_len: u32,
-         out_ptr: u32,
-         out_cap: u32|
-         -> i32 { db_get_impl(caller, key_ptr, key_len, out_ptr, out_cap) },
+        |caller, (key_ptr, key_len, out_ptr, out_cap)| {
+            Box::new(db_get_impl(caller, key_ptr, key_len, out_ptr, out_cap))
+        },
     )?;
 
-    linker.func_wrap(
+    linker.func_wrap_async(
         "nx",
         "db_set",
-        |caller: Caller<'_, HostState>,
-         key_ptr: u32,
-         key_len: u32,
-         val_ptr: u32,
-         val_len: u32|
-         -> i32 { db_set_impl(caller, key_ptr, key_len, val_ptr, val_len) },
-    )?;
-
-    linker.func_wrap(
-        "nx",
-        "db_exists",
-        |caller: Caller<'_, HostState>, key_ptr: u32, key_len: u32| -> i32 {
-            db_exists_impl(caller, key_ptr, key_len)
+        |caller, (key_ptr, key_len, val_ptr, val_len)| {
+            Box::new(db_set_impl(caller, key_ptr, key_len, val_ptr, val_len))
         },
     )?;
 
-    linker.func_wrap(
+    linker.func_wrap_async("nx", "db_exists", |caller, (key_ptr, key_len)| {
+        Box::new(db_exists_impl(caller, key_ptr, key_len))
+    })?;
+
+    linker.func_wrap_async(
         "nx",
         "db_scan",
-        |caller: Caller<'_, HostState>,
-         prefix_ptr: u32,
-         prefix_len: u32,
-         cursor: u64,
-         limit: u32,
-         out_ptr: u32,
-         out_cap: u32|
-         -> i32 {
-            db_scan_impl(
+        |caller, (prefix_ptr, prefix_len, cursor, limit, out_ptr, out_cap)| {
+            Box::new(db_scan_impl(
                 caller, prefix_ptr, prefix_len, cursor, limit, out_ptr, out_cap,
-            )
+            ))
         },
     )?;
 
-    linker.func_wrap(
+    linker.func_wrap_async(
         "nx",
         "db_keys",
-        |caller: Caller<'_, HostState>,
-         prefix_ptr: u32,
-         prefix_len: u32,
-         cursor: u64,
-         limit: u32,
-         out_ptr: u32,
-         out_cap: u32|
-         -> i32 {
-            db_keys_impl(
+        |caller, (prefix_ptr, prefix_len, cursor, limit, out_ptr, out_cap)| {
+            Box::new(db_keys_impl(
                 caller, prefix_ptr, prefix_len, cursor, limit, out_ptr, out_cap,
-            )
+            ))
         },
     )?;
 
-    linker.func_wrap(
+    linker.func_wrap_async(
         "nx",
         "db_scan_after",
-        |caller: Caller<'_, HostState>,
-         prefix_ptr: u32,
-         prefix_len: u32,
-         start_after_ptr: u32,
-         start_after_len: u32,
-         limit: u32,
-         out_ptr: u32,
-         out_cap: u32|
-         -> i32 {
-            db_scan_after_impl(
+        |caller, (prefix_ptr, prefix_len, start_after_ptr, start_after_len, limit, out_ptr, out_cap)| {
+            Box::new(db_scan_after_impl(
                 caller,
                 KeyCursorPageRequest {
                     prefix_ptr,
@@ -623,23 +620,15 @@ pub fn add_to_linker(linker: &mut Linker<HostState>) -> Result<()> {
                     out_ptr,
                     out_cap,
                 },
-            )
+            ))
         },
     )?;
 
-    linker.func_wrap(
+    linker.func_wrap_async(
         "nx",
         "db_keys_after",
-        |caller: Caller<'_, HostState>,
-         prefix_ptr: u32,
-         prefix_len: u32,
-         start_after_ptr: u32,
-         start_after_len: u32,
-         limit: u32,
-         out_ptr: u32,
-         out_cap: u32|
-         -> i32 {
-            db_keys_after_impl(
+        |caller, (prefix_ptr, prefix_len, start_after_ptr, start_after_len, limit, out_ptr, out_cap)| {
+            Box::new(db_keys_after_impl(
                 caller,
                 KeyCursorPageRequest {
                     prefix_ptr,
@@ -650,17 +639,13 @@ pub fn add_to_linker(linker: &mut Linker<HostState>) -> Result<()> {
                     out_ptr,
                     out_cap,
                 },
-            )
+            ))
         },
     )?;
 
-    linker.func_wrap(
-        "nx",
-        "db_delete",
-        |caller: Caller<'_, HostState>, key_ptr: u32, key_len: u32| -> i32 {
-            db_delete_impl(caller, key_ptr, key_len)
-        },
-    )?;
+    linker.func_wrap_async("nx", "db_delete", |caller, (key_ptr, key_len)| {
+        Box::new(db_delete_impl(caller, key_ptr, key_len))
+    })?;
 
     Ok(())
 }

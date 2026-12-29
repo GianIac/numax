@@ -18,7 +18,8 @@ Three things, and only three:
 2. Has a local embedded key/value datastore, state lives next to the code.
 3. Syncs state across nodes with CRDTs and gossip.
 
-You write a WASM module. numax runs it. The state is there. Sync just happens.
+Run a WASM module once or keep it running to handle events and HTTP requests.
+Ordinary key/value writes stay local. CRDT updates replicate between peers.
 
 <p align="center">
   <img src="./docs/numax-demo.gif" width="1200" alt="demo">
@@ -192,6 +193,20 @@ pub extern "C" fn run() {
 ```
 
 Same module, any node. State stays local. Sync happens through the runtime.
+
+### Serving a reactive HTTP guest
+
+For a module exporting `init`, `shutdown`, `memory` and `on_request`, grant
+application HTTP access explicitly:
+
+```sh
+nx run --serve-http app.wasm
+```
+
+This runs the guest in reactive mode at `http://127.0.0.1:8080` without enabling node
+management. See the [CLI reference](docs/nx-site/src/content/docs/reference/cli.md#reactive-http) for custom addresses and the separate opt-in for LAN access.
+
+> To replace the guest without restarting the node, start it with `--reload-socket` and use `nx reload` from the same machine. The listener, peer connections and confirmed CRDT writes survive the switch. HTTP may briefly return `503`; guest memory and globals start fresh. See the [local reload instructions](docs/nx-site/src/content/docs/design/hot-reload.md) or try the [three-node Collaborative Todo demo](examples/collaborative_todo/README.md).
 
 ---
 

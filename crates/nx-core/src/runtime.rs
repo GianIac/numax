@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow};
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
@@ -19,11 +19,52 @@ use crate::observability::{
 use crate::sync_config::SyncConfig;
 use crate::sync_manager::{SyncHandle, SyncManager};
 
+pub mod http;
 mod lifecycle;
 
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const NODE_ID_STORE_KEY: &[u8] = b"__nx/runtime/node_id";
 const WASM_EPOCH_INTERVAL: Duration = Duration::from_millis(10);
+const MODULE_CACHE_CAPACITY: usize = 16;
+const MODULE_CACHE_IMAGE_BYTES: usize = 64 << 20;
+
+#[derive(Default)]
+struct ModuleCache {
+    // Least recently used first. With at most 16 entries a scan avoids a second index.
+    entries: VecDeque<([u8; 32], Module)>,
+    image_bytes: usize,
+}
+
+impl ModuleCache {
+    fn image_size(module: &Module) -> usize {
+        let image = module.image_range();
+        image.end.addr() - image.start.addr()
+    }
+
+    fn get(&mut self, key: &[u8; 32]) -> Option<Module> {
+        let index = self.entries.iter().position(|(hash, _)| hash == key)?;
+        let entry = self.entries.remove(index)?;
+        let module = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(module)
+    }
+
+    fn insert(&mut self, key: [u8; 32], module: &Module, budget: usize) -> Vec<Module> {
+        let mut evicted = Vec::new();
+        let size = Self::image_size(module);
+        if size > budget {
+            return evicted;
+        }
+        while self.entries.len() >= MODULE_CACHE_CAPACITY || self.image_bytes > budget - size {
+            let (_, oldest) = self.entries.pop_front().expect("cache accounting mismatch");
+            self.image_bytes -= Self::image_size(&oldest);
+            evicted.push(oldest);
+        }
+        self.entries.push_back((key, module.clone()));
+        self.image_bytes += size;
+        evicted
+    }
+}
 
 /// Advance epochs independently of Tokio: a guest may occupy its only worker.
 struct EpochTicker {
@@ -106,6 +147,8 @@ impl Default for RuntimeConfig {
 
 /// Host status associated with the Store.
 pub struct HostState {
+    pub(crate) kv_slot: Arc<tokio::sync::Semaphore>,
+    pub(crate) http_response: http::Submission,
     pub(crate) callback_bytes: Option<Vec<u8>>,
     pub wasi: Option<p1::WasiP1Ctx>,
     pub store: Arc<NxStore>,
@@ -116,6 +159,7 @@ pub struct HostState {
 }
 
 pub(crate) struct RuntimeExecutor {
+    kv_slot: Arc<tokio::sync::Semaphore>,
     engine: Engine,
     _epoch_ticker: EpochTicker,
     linker: Linker<HostState>,
@@ -124,7 +168,7 @@ pub(crate) struct RuntimeExecutor {
     store: Arc<NxStore>,
     metrics: Arc<RuntimeMetrics>,
     sync_handle: Option<SyncHandle>,
-    module_cache: Mutex<HashMap<[u8; 32], Module>>,
+    module_cache: Mutex<ModuleCache>,
 }
 
 pub struct Runtime {
@@ -180,6 +224,7 @@ impl Runtime {
 
         // host_net (namespace "nx", func "net_node_id", "net_peers")
         host_api::net::add_to_linker(&mut linker)?;
+        http::register(&mut linker)?;
 
         // host_crdt (namespace "nx", func "crdt_gcounter_inc", "crdt_gcounter_value")
         host_api::crdt::add_to_linker(&mut linker)?;
@@ -221,6 +266,7 @@ impl Runtime {
         };
 
         let executor = Arc::new(RuntimeExecutor {
+            kv_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             _epoch_ticker: EpochTicker::start(engine.clone())?,
             engine,
             linker,
@@ -229,7 +275,7 @@ impl Runtime {
             store: Arc::clone(&store),
             metrics: Arc::clone(&metrics),
             sync_handle: sync_handle.clone(),
-            module_cache: Mutex::new(HashMap::new()),
+            module_cache: Mutex::new(ModuleCache::default()),
         });
         let module_registry = ModuleRegistry::new(Arc::clone(&store));
 
@@ -310,6 +356,13 @@ impl Runtime {
             tracing::debug!("shutdown: no sync configured, skipping sync manager");
         }
 
+        // A cancelled guest can leave an already submitted KV operation in flight.
+        // Close admission while holding its slot, before starting the final flush.
+        let slot = &self.executor.kv_slot;
+        if !slot.is_closed() {
+            let _permit = slot.acquire().await?;
+            slot.close();
+        }
         let flush = self.final_flush.get_or_insert_with(|| {
             let store = Arc::clone(&self.store);
             tokio::task::spawn_blocking(move || {
@@ -519,8 +572,10 @@ impl RuntimeExecutor {
             let wasi = WasiCtx::builder().inherit_stdio().inherit_args().build_p1();
 
             HostState {
+                kv_slot: self.kv_slot.clone(),
                 wasi: Some(wasi),
                 callback_bytes: None,
+                http_response: Default::default(),
                 store: store_db,
                 sync_handle: self.sync_handle.clone(),
                 module_id,
@@ -528,8 +583,10 @@ impl RuntimeExecutor {
             }
         } else {
             HostState {
+                kv_slot: self.kv_slot.clone(),
                 wasi: None,
                 callback_bytes: None,
+                http_response: Default::default(),
                 store: store_db,
                 sync_handle: self.sync_handle.clone(),
                 module_id,
@@ -637,24 +694,30 @@ impl RuntimeExecutor {
             .lock()
             .map_err(|_| anyhow!("module cache lock poisoned"))?
             .get(&cache_key)
-            .cloned()
         {
             return Ok((module, true));
         }
 
         let module = Module::new(&self.engine, wasm_bytes)
             .map_err(|e| anyhow!("Invalid module (compile/validate): {e}"))?;
-        self.module_cache
+        let mut cache = self
+            .module_cache
             .lock()
-            .map_err(|_| anyhow!("module cache lock poisoned"))?
-            .insert(cache_key, module.clone());
+            .map_err(|_| anyhow!("module cache lock poisoned"))?;
+        // A parallel miss may have populated this key while compilation ran unlocked.
+        if let Some(existing) = cache.get(&cache_key) {
+            return Ok((existing, false));
+        }
+        let evicted = cache.insert(cache_key, &module, MODULE_CACHE_IMAGE_BYTES);
+        drop(cache);
+        drop(evicted);
 
         Ok((module, false))
     }
 
     #[cfg(test)]
     pub(crate) fn cached_module_count(&self) -> usize {
-        self.module_cache.lock().unwrap().len()
+        self.module_cache.lock().unwrap().entries.len()
     }
 }
 
@@ -685,7 +748,7 @@ fn load_or_create_node_id(store: &NxStore) -> Result<NodeId> {
 }
 
 #[cfg(unix)]
-async fn wait_for_shutdown_signal() -> ShutdownSignal {
+pub async fn wait_for_shutdown_signal() -> ShutdownSignal {
     use tokio::signal::unix::{SignalKind, signal};
 
     let mut sigint = match signal(SignalKind::interrupt()) {
@@ -722,7 +785,7 @@ async fn wait_for_shutdown_signal() -> ShutdownSignal {
 }
 
 #[cfg(not(unix))]
-async fn wait_for_shutdown_signal() -> ShutdownSignal {
+pub async fn wait_for_shutdown_signal() -> ShutdownSignal {
     if let Err(e) = tokio::signal::ctrl_c().await {
         tracing::warn!(error = %e, "failed to listen for Ctrl+C");
     }
@@ -1447,6 +1510,64 @@ mod tests {
             .unwrap();
 
         assert_eq!(runtime.store.get(b"key").unwrap(), Some(b"value".to_vec()));
+    }
+
+    #[test]
+    fn module_cache_promotes_hits_and_respects_image_budget() {
+        let engine = Engine::default();
+        let module = Module::new(&engine, minimal_run_module()).unwrap();
+        let size = ModuleCache::image_size(&module);
+        let mut cache = ModuleCache::default();
+        let budget = 2 * size;
+        cache.insert([0; 32], &module, budget);
+        cache.insert([1; 32], &module, budget);
+        assert!(cache.get(&[0; 32]).is_some());
+        cache.insert([2; 32], &module, budget);
+        assert!(cache.get(&[1; 32]).is_none());
+        assert!(cache.get(&[0; 32]).is_some());
+        assert!(cache.get(&[2; 32]).is_some());
+        assert_eq!(cache.image_bytes, budget);
+
+        let oversized = Module::new(
+            &engine,
+            format!(r#"(module (data "{}"))"#, "a".repeat(budget)),
+        )
+        .unwrap();
+        assert!(ModuleCache::image_size(&oversized) > budget);
+        cache.insert([3; 32], &oversized, budget);
+        assert!(cache.get(&[3; 32]).is_none());
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.image_bytes, budget);
+    }
+
+    #[tokio::test]
+    async fn concurrent_compilations_share_one_cached_image() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(RuntimeConfig {
+            datastore_path: directory.path().into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let wasm = minimal_run_module();
+        let start = std::sync::Barrier::new(4);
+        let modules = std::thread::scope(|scope| {
+            let threads = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        runtime.executor.compile(&wasm).unwrap().0
+                    })
+                })
+                .collect::<Vec<_>>();
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(modules.iter().all(|m| Module::same(&modules[0], m)));
+        let cache = runtime.executor.module_cache.lock().unwrap();
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.image_bytes, ModuleCache::image_size(&modules[0]));
     }
 
     #[tokio::test]

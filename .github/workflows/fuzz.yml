@@ -38,7 +38,7 @@ jobs:
       - name: Install nightly Rust
         uses: actions-rust-lang/setup-rust-toolchain@9d7e65c320fdb52dcd45ffaa68deb6c02c8754d9 # v1.12.0
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-08-18
           rustflags: ""
 
       - name: Install cargo-fuzz

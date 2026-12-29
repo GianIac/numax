@@ -1,14 +1,17 @@
 mod config;
+#[cfg(any(unix, windows))]
+mod reload;
 
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{
     Arg, Args, ColorChoice, Command, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
@@ -16,8 +19,11 @@ use clap::{
 use clap_complete::{Shell, generate};
 use config::*;
 use nx_api::ManagementServer;
+use nx_api::application::Application;
 use nx_core::SharedRuntimeControl;
-use nx_core::runtime::{DEFAULT_SHUTDOWN_TIMEOUT, Runtime, RuntimeConfig};
+use nx_core::runtime::{
+    DEFAULT_SHUTDOWN_TIMEOUT, Runtime, RuntimeConfig, wait_for_shutdown_signal,
+};
 use nx_core::sync_manager::{
     DEFAULT_MIGRATION_BATCH_BYTES, DEFAULT_MIGRATION_BATCH_SIZE, MigrationOptions,
     migrate_sync_schema_at_path,
@@ -218,6 +224,48 @@ fn cli_command(color_choice: ColorChoice) -> Command {
         .color(color_choice)
 }
 
+const ONE_SHOT_ARGS: [&str; 8] = [
+    "settle_for",
+    "wait_before_run",
+    "print_gcounter",
+    "print_pncounter",
+    "print_lww_register",
+    "print_lww_map",
+    "print_orset",
+    "print_rga",
+];
+
+#[derive(Args, Debug)]
+struct HttpArgs {
+    /// Grant network.serve and run a reactive HTTP guest (does not enable management).
+    #[arg(long, conflicts_with_all = ONE_SHOT_ARGS)]
+    serve_http: bool,
+
+    /// Application HTTP address (default with --serve-http: 127.0.0.1:8080).
+    #[arg(long, requires = "serve_http", value_name = "IP:PORT")]
+    http_listen: Option<SocketAddr>,
+
+    /// Allow an explicitly configured non-loopback application HTTP address.
+    #[arg(long, requires_all = ["serve_http", "http_listen"])]
+    http_allow_non_loopback: bool,
+}
+
+impl HttpArgs {
+    fn listen_addr(&self) -> Result<Option<SocketAddr>> {
+        if !self.serve_http {
+            return Ok(None);
+        }
+        let addr = self
+            .http_listen
+            .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)));
+        anyhow::ensure!(
+            addr.ip().is_loopback() || self.http_allow_non_loopback,
+            "non-loopback --http-listen requires --http-allow-non-loopback"
+        );
+        Ok(Some(addr))
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "nx")]
 #[command(version)]
@@ -231,8 +279,15 @@ enum Cli {
         module: PathBuf,
 
         /// Keep a guest with init and shutdown exports alive until a shutdown signal.
-        #[arg(long, conflicts_with_all = ["settle_for", "wait_before_run", "print_gcounter", "print_pncounter", "print_lww_register", "print_lww_map", "print_orset", "print_rga"])]
+        #[arg(long, conflicts_with_all = ONE_SHOT_ARGS)]
         reactive: bool,
+
+        #[command(flatten)]
+        http: HttpArgs,
+
+        /// Enable local operator reloads on a Unix socket or Windows named pipe.
+        #[arg(long, value_name = "SOCKET")]
+        reload_socket: Option<PathBuf>,
 
         #[command(flatten)]
         node: NodeArgs,
@@ -274,6 +329,17 @@ enum Cli {
     Serve {
         #[command(flatten)]
         node: NodeArgs,
+    },
+
+    /// Replace the reactive guest of a running local node
+    Reload {
+        /// Private Unix socket or local Windows named pipe of the target node.
+        #[arg(long, value_name = "SOCKET")]
+        socket: PathBuf,
+
+        /// Replacement WebAssembly artifact.
+        #[arg(value_name = "WASM")]
+        module: PathBuf,
     },
 
     /// Inspect and validate Numax configuration files
@@ -464,11 +530,26 @@ fn runtime_config_from_effective(
     (config, discovery)
 }
 
+async fn start_http_application(
+    runtime: &mut Runtime,
+    bytes: &[u8],
+    addr: SocketAddr,
+) -> Result<(Application, tokio::net::TcpListener)> {
+    let guest = runtime.start_http_guest(bytes).await?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("cannot bind application HTTP listener at {addr}"))?;
+    info!(address = %listener.local_addr()?, "application HTTP listening");
+    Ok((Application::new(guest), listener))
+}
+
 async fn real_main(cli: Cli) -> Result<()> {
     match cli {
         Cli::Run {
             module,
             reactive,
+            http,
+            reload_socket,
             node,
             settle_for,
             wait_before_run,
@@ -479,6 +560,16 @@ async fn real_main(cli: Cli) -> Result<()> {
             print_orset,
             print_rga,
         } => {
+            let http_addr = http.listen_addr()?;
+            anyhow::ensure!(
+                reload_socket.is_none() || reactive || http_addr.is_some(),
+                "--reload-socket requires --reactive or --serve-http"
+            );
+            #[cfg(not(any(unix, windows)))]
+            anyhow::ensure!(
+                reload_socket.is_none(),
+                "reactive guest reload requires Unix or Windows"
+            );
             check_module_path(&module)?;
             let resolved = resolve_node_args(node)?;
             let effective = resolved.effective;
@@ -512,6 +603,23 @@ async fn real_main(cli: Cli) -> Result<()> {
             let run_result: Result<()> = async {
                 rt.start_observability().await?;
                 rt.start_sync().await?;
+                #[cfg(any(unix, windows))]
+                if let Some(path) = reload_socket {
+                    return reload::run(&mut rt, &bytes, http_addr, &path).await;
+                }
+                if let Some(addr) = http_addr {
+                    let shutdown = wait_for_shutdown_signal();
+                    tokio::pin!(shutdown);
+                    let (app, listener) = tokio::select! {
+                        biased;
+                        _ = &mut shutdown => return Ok(()),
+                        app = start_http_application(&mut rt, &bytes, addr) => app?,
+                    };
+                    return app
+                        .serve_until(listener, shutdown)
+                        .await
+                        .context("application HTTP server failed");
+                }
                 if reactive {
                     return rt.run_reactive(&bytes).await;
                 }
@@ -587,6 +695,15 @@ async fn real_main(cli: Cli) -> Result<()> {
 
             run_result?;
             shutdown_result?;
+        }
+        Cli::Reload { socket, module } => {
+            #[cfg(any(unix, windows))]
+            reload::request(&socket, &module).await?;
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = (socket, module);
+                anyhow::bail!("reactive guest reload requires Unix or Windows");
+            }
         }
         Cli::Serve { node } => {
             let resolved = resolve_node_args(node)?;
@@ -1864,6 +1981,60 @@ mod tests {
                 .unwrap_err();
             let plain = plain_error.render().to_string();
             assert!(!plain.contains("\u{1b}["), "help output: {plain}");
+        }
+
+        #[test]
+        fn serve_http_requires_explicit_opt_in() {
+            let parse = |args: &[&str]| {
+                let Cli::Run { http, .. } = Cli::try_parse_from(
+                    ["nx", "run", "app.wasm"]
+                        .into_iter()
+                        .chain(args.iter().copied()),
+                )?
+                else {
+                    unreachable!()
+                };
+                http.listen_addr()
+            };
+            assert_eq!(parse(&[]).unwrap(), None);
+            assert_eq!(parse(&["--reactive"]).unwrap(), None);
+            assert!(parse(&["--reactive", "--http-listen", "127.0.0.1:8080"]).is_err());
+            assert!(parse(&["--reactive", "--http-allow-non-loopback"]).is_err());
+            assert!(parse(&["--serve-http", "--http-allow-non-loopback"]).is_err());
+            let grant = ["--serve-http"];
+            assert_eq!(
+                parse(&grant).unwrap(),
+                Some("127.0.0.1:8080".parse().unwrap())
+            );
+            for addr in ["127.0.0.2:8000", "[::1]:8000"] {
+                let args = [&grant[..], &["--http-listen", addr]].concat();
+                assert_eq!(parse(&args).unwrap(), Some(addr.parse().unwrap()));
+            }
+            for addr in ["0.0.0.0:80", "[::]:80", "192.0.2.1:80", "[2001:db8::1]:80"] {
+                let mut args = [&grant[..], &["--http-listen", addr]].concat();
+                assert!(
+                    parse(&args)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("--http-allow-non-loopback")
+                );
+                args.push("--http-allow-non-loopback");
+                assert_eq!(parse(&args).unwrap(), Some(addr.parse().unwrap()));
+            }
+        }
+
+        #[test]
+        fn serve_http_rejects_one_shot_options() {
+            for (flag, value) in [
+                ("--settle-for", "1s"),
+                ("--wait-before-run", "1s"),
+                ("--print-gcounter", "key"),
+            ] {
+                let error =
+                    Cli::try_parse_from(["nx", "run", "--serve-http", flag, value, "app.wasm"])
+                        .unwrap_err();
+                assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+            }
         }
 
         #[test]

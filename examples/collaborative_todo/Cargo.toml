@@ -1,0 +1,19 @@
+[package]
+name = "collaborative_todo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+alternate-ui = []
+
+[dependencies]
+nx-sdk = { path = "../../crates/nx-sdk" }
+
+[profile.release]
+panic = "abort"
+
+[workspace]

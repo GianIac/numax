@@ -3,13 +3,28 @@ title: CLI
 description: Reference for the `nx` command line interface.
 ---
 
-`nx` is the Numax command line interface. It has five commands:
+`nx` is the Numax command line interface. It has six commands:
 
-- `nx run` - load and execute a WASM module
-- `nx serve` - run a node without executing a WASM module
-- `nx config` - manage configuration files
-- `nx migrate` - migrate a datastore schema offline
-- `nx completions` - generate shell completion scripts
+## Contents
+
+- [`nx run`](#nx-run) - load and execute a WASM module
+  - [Storage](#storage)
+  - [Networking and peer discovery](#networking)
+  - [Reactive HTTP](#reactive-http)
+  - [Timing](#timing)
+  - [Inspecting CRDT state](#inspecting-crdt-state)
+  - [Logging](#logging)
+  - [Observability](#observability)
+  - [TLS / mTLS](#tls--mtls)
+  - [Debug](#debug)
+  - [Configuration precedence](#configuration-precedence)
+- [`nx completions`](#nx-completions) - generate shell completion scripts
+- [`nx migrate`](#nx-migrate) - migrate a datastore schema offline
+- [`nx config`](#nx-config) - manage configuration files
+- [`nx serve`](#nx-serve) - run a node without executing a WASM module
+- [`nx reload`](#nx-reload) - replace a running reactive guest on a local node
+- [TOML config file reference](#toml-config-file-reference)
+- [Full two-node example](#full-two-node-example)
 
 ---
 
@@ -19,7 +34,7 @@ description: Reference for the `nx` command line interface.
 nx run <MODULE> [OPTIONS]
 ```
 
-Loads `<MODULE>`, starts the runtime, calls `run()` once, then exits.
+By default, loads `<MODULE>`, starts the runtime, calls `run()` once, then exits.
 If `--listen` is passed, sync is enabled and the runtime stays alive
 until `--settle-for` elapses, or until SIGINT/SIGTERM if no settle window is set.
 
@@ -53,6 +68,46 @@ Sync is disabled by default. Pass `--listen` to enable it.
 `NX_PEERS` accepts a comma-separated list: `NX_PEERS=127.0.0.1:9001,127.0.0.1:9002`
 Dynamic discovery still requires `--listen`. Explicit `--peer` values remain an
 additional static source and are not treated as bootstrap seeds.
+
+### Reactive HTTP
+
+`nx run --reactive app.wasm` runs a [reactive guest](../../design/event-model/)
+until shutdown. It does **not** open an application socket, even when the guest
+exports `on_request`. To serve a guest with `init`, `shutdown`, `memory` and
+`on_request`, choose one of these commands:
+
+```sh
+# Local access at http://127.0.0.1:8080
+nx run --serve-http app.wasm
+
+# IPv6 loopback on a different port
+nx run --serve-http --http-listen '[::1]:8090' app.wasm
+
+# LAN: replace the address with one assigned to this host
+nx run --serve-http --http-listen 192.168.1.20:8080 \
+  --http-allow-non-loopback app.wasm
+```
+
+| Flag | Effect |
+|---|---|
+| `--reactive` | Run lifecycle hooks and callbacks instead of a one-shot entry point. |
+| `--serve-http` | Grant `network.serve` for this invocation and run the guest in reactive mode. No separate `--reactive` flag is needed. |
+| `--http-listen <IP:PORT>` | Override `127.0.0.1:8080`. Requires `--serve-http`. Use brackets for IPv6. |
+| `--http-allow-non-loopback` | Permit an explicit non-loopback address, including `0.0.0.0` or `[::]`. Requires `--serve-http` and `--http-listen`. |
+
+These options are CLI-only, not inherited from TOML or `NX_*`. A missing
+export or a bind failure stops startup. A wildcard exposes
+the app on all interfaces of that address family. This listener uses plain
+HTTP; it does not apply peer TLS or management authentication. Restrict access
+to trusted clients or use an appropriate reverse proxy.
+
+The guest handles **all** paths, even `/api/v1/modules`. This grant neither
+starts nor authorizes the management API. `--listen` is for peer sync, not
+application HTTP. See the [HTTP contract](../../design/http-serving/) for
+request limits, error responses and SDK usage. Stop with Ctrl-C.
+
+To opt into local hot reload, add `--reload-socket <SOCKET>` to either
+`--reactive` or `--serve-http`; see [`nx reload`](#nx-reload).
 
 ### Timing
 
@@ -333,6 +388,46 @@ and readiness. See the [Management API guide](/numax/guides/management-api/).
 
 If sync, observability and management are all disabled, the process still waits
 for a shutdown signal and logs a warning.
+
+---
+
+## nx reload
+
+```sh
+nx reload --socket <SOCKET> <WASM>
+```
+
+The target node must have been started with `nx run --reactive` or
+`nx run --serve-http` and `--reload-socket <SOCKET>`. Run `nx reload` as
+the same OS user in a second terminal. Use the same endpoint for both commands.
+
+**Linux and macOS:** use a Unix socket in a private directory. `pwd -P`
+resolves symlinks such as `/tmp` on macOS.
+
+```sh
+mkdir -m 700 ./nx-control
+nx run --serve-http --reload-socket "$(pwd -P)/nx-control/node.sock" app.wasm
+nx reload --socket "$(pwd -P)/nx-control/node.sock" replacement.wasm
+```
+
+**Windows (PowerShell):** use a local named pipe, not a filesystem path or
+a remote host. Choose a different pipe name for each running node.
+
+```powershell
+nx run --serve-http --reload-socket '\\.\pipe\numax-demo' app.wasm
+nx reload --socket '\\.\pipe\numax-demo' replacement.wasm
+```
+
+The CLI sends the replacement file (up to 16 MiB),
+not its path; the node does not have to resolve the path. The application
+and management HTTP endpoints do not support reload.
+
+The replacement keeps the same listener and datastore but starts with
+fresh guest memory. Invalid exports leave the old guest serving. If the
+replacement's `init()` fails, the old guest resumes, but effects that
+already occurred are not rolled back. There is no automatic retry after
+a lost reply. See the [hot reload contract](../../design/hot-reload/) for
+the switch and shutdown behavior.
 
 ---
 

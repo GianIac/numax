@@ -13,6 +13,7 @@ the wire contract and future SDK bindings can stay consistent.
 
 ## Contents
 
+- [Remote Operation Callback](#remote-operation-callback)
 - [ABI Conventions](#abi-conventions)
 - [Error Codes](#error-codes)
 - [Limits](#limits)
@@ -23,6 +24,9 @@ the wire contract and future SDK bindings can stay consistent.
 - [System API](#system-api)
 - [Network API](#network-api)
 - [Logging API](#logging-api)
+- [Full Example](#full-example)
+- [Reactive timer and network ABI](#reactive-timer-and-network-abi)
+- [Reactive HTTP ABI](#reactive-http-abi)
 - [Roadmap](#roadmap)
 
 ---
@@ -961,7 +965,8 @@ Returns the current module identifier provided by the runtime.
 fn host_capabilities(out_ptr: u32, out_cap: u32) -> i32
 ```
 
-Returns UTF-8 capability names separated by `\n`.
+Returns UTF-8 host import names separated by `\n`. The list describes runtime
+support, not permissions. It includes `http_respond` even when serving is disabled.
 
 ### `event_emit`
 
@@ -1090,6 +1095,25 @@ and 1..128 bytes); payload may be empty, up to 16384 bytes. `0` means queued
 locally; `-3` invalid arguments/frame, `-5` network unavailable, `-6` peer not
 connected, `-7` outbox full. A configured frame limit may further constrain encoded size.
 
+## Reactive HTTP ABI
+
+With the operator's `network.serve` grant, export wasm32 `memory` and
+`on_request(request_len: i32) -> ()` alongside `init` and `shutdown`.
+Without serving, startup and reload ignore exports named `on_request`.
+
+1. Read the encoded request with `nx.event_read(out_ptr, capacity) -> i32`.
+   `request_len` counts the entire frame in bytes. Reads are repeatable and
+   return the byte count, `-2` for insufficient capacity or `-3` for an
+   invalid memory range or missing callback data.
+2. Submit one encoded response with `nx.http_respond(ptr: i32, len: i32) -> i32`.
+   The host copies the frame and returns `0` on success. Outside the request
+   callback it returns `-3`. An invalid or repeated submission returns `-3`
+   and invalidates the entire response.
+3. Return normally to commit the staged response. A trap or timeout discards it.
+
+See [HTTP serving](../../design/http-serving/#binary-layout-revision-1) for
+the request and response byte layouts, limits and failure behavior.
+
 ## Roadmap
 
 This section is only a compact API-surface tracker. The authoritative project
@@ -1110,10 +1134,11 @@ roadmap lives in [Roadmap](/numax/roadmap/).
 - Crypto: `random_bytes`, `hash_sha256`, `hash_blake3`
 - System: `env_get`, `module_id`, `abort`, `host_capabilities`, `event_emit`
 - Network introspection: `net_node_id`, `net_peers`
+- HTTP serving: `on_request` (guest export), `event_read`, `http_respond`
 - Direct messages and callbacks: `net_send_to`, `event_read`, `on_message`,
   `on_tick`, `on_peer_connected`, `on_peer_disconnected`
 
 ### Planned
 
-- Optional HTTP/client APIs remain out of scope until a capability model is
+- Outbound HTTP client APIs remain out of scope until a capability model is
   formalized.

@@ -329,7 +329,7 @@ let val: Option<Vec<u8>> = system::env_get("NX_MY_VAR")?;
 // Module identifier set by the runtime
 let id: String = system::module_id()?;
 
-// List available host capabilities (newline-separated)
+// List host imports implemented by the runtime
 let caps: Vec<String> = system::host_capabilities()?;
 
 // Emit a named event to the runtime
@@ -338,6 +338,10 @@ system::event_emit("my.event", b"payload")?;
 // Abort with a message visible in the host log
 system::abort("something went wrong");
 ```
+
+`system::host_capabilities()` reports support, not permissions. For example,
+`http_respond` is listed even without the operator's `network.serve` grant.
+It can only submit a response during an HTTP request callback.
 
 `abort` is `-> !`. It calls `ffi::abort` and then spins forever on `core::hint::spin_loop()`.
 The host converts the FFI call into a Wasmtime trap that terminates the guest.

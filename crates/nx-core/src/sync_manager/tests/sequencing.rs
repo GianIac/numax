@@ -305,7 +305,9 @@ async fn transport_host_api_preserves_internal_error_code_and_rejects_before_acc
     let mut guest = wasmtime::Store::new(
         &engine,
         crate::runtime::HostState {
+            kv_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             callback_bytes: None,
+            http_response: Default::default(),
             wasi: None,
             store: Arc::clone(&store),
             sync_handle: Some(manager.handle()),

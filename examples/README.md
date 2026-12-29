@@ -26,6 +26,7 @@ Examples that replicate state across Numax nodes using CRDTs and converge throug
 | [`distributed_magnets`](distributed_magnets/README.md) | Distributed Magnetic Optimization Algorithm swarm: particles publish their position (LWW-Register) and pull toward whichever anchor or peer has the most mass. |
 | [`distributed_counter`](distributed_counter/README.md) | Grow-only distributed counter (GCounter). |
 | [`reactive_dashboard`](reactive_dashboard/README.md) | Two shops replicate inventory changes to a warehouse; a reactive Rust guest opens and clears a reorder alert. |
+| [`collaborative_todo`](collaborative_todo/README.md) | Three nodes share a browser todo list; hot reload changes one node's UI without moving the URL or losing todos. |
 | [`distributed_inventory`](distributed_inventory/README.md) | Two-way stock counter (PNCounter) for restocks, sales, and returns. |
 | [`distributed_status`](distributed_status/README.md) | Single latest-value service status (LWW-Register). |
 | [`distributed_settings`](distributed_settings/README.md) | Distributed settings document with per-field last-writer-wins resolution (LWW-Map). |
@@ -60,6 +61,7 @@ Examples that build guests in languages other than Rust.
 
 | Example | Description |
 | --- | --- |
+| [`guest_assemblyscript`](guest_assemblyscript/README.md) | Minimal AssemblyScript guest using static UTF-8 data and the raw Numax logging ABI. |
 | [`guest_c`](guest_c/README.md) | Minimal C guest compiled to WASM, with manual host imports and no libc. |
 | [`guest_cpp`](guest_cpp/README.md) | Minimal C++ guest compiled to WASM, using `import_name`/`export_name` instead of `extern "C"`. |
 | [`guest_python`](guest_python/README.md) | Minimal Python guest using embedded RustPython and the raw Numax host ABI. |

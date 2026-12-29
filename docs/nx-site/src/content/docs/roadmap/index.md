@@ -24,7 +24,7 @@ description: Current status and planned versions.
 
 ## Status and goal
 
-- **Latest version**: `v0.1.6` (Peer Discovery - SWIM & Gossip K-fanout).
+- **Latest published version**: [GitHub Releases](https://github.com/GianIac/numax/releases/latest). A checked milestone does not imply a published binary.
 - **Final goal of the cycle**: stable `v0.2.0`.
 - **Philosophy of intermediate releases**: every `0.1.x` is a **stable and usable** release. Capabilities are added incrementally without sacrificing quality.
 
@@ -62,7 +62,7 @@ Unlike `v0.1.0` (declared for non-critical workloads), `v0.2.0` must guarantee:
 | [`v0.2.0-rc.1`](#roadmap-v020-rc1) | Release Candidate hardening | planned |
 | [`v0.2.0`](#roadmap-v020) | **Stable - production-ready, any criticality** | final goal |
 
-> **Legend**: released = previous stable release; current = latest stable release; planned = future work; final goal = end of the cycle.
+> **Legend**: released = published milestone; implemented = code present, see release criteria below; planned = future work; final goal = end of the cycle.
 
 ---
 
@@ -247,43 +247,43 @@ the Numax node, reconnecting its peers or losing confirmed CRDT writes.
 HTTP requests may be briefly unavailable during reload.
 
 **HTTP serving**:
-- [ ] Add an `on_request(req) -> response` callback for reactive modules.
+- [x] Add an `on_request(req) -> response` callback for reactive modules.
       The guest handles routing; the host enforces request and response size
       limits, bounded queues and execution timeouts.
-- [ ] Require an explicit `network.serve` grant from the operator. Bind to
+- [x] Require an explicit `network.serve` grant from the operator. Bind to
       loopback by default; listening on an external interface requires opt-in.
       Serving application traffic does not grant access to node management.
 
 **Hot reload**:
-- [ ] Add `nx reload` for one running reactive guest on a local node.
+- [x] Add `nx reload` for one running reactive guest on a local node.
       The command identifies the target node and replacement WASM artifact
       explicitly. Only the operator can trigger it.
-- [ ] Validate the replacement before switching traffic. If compilation or
+- [x] Validate the replacement before switching traffic. If compilation or
       export validation fails, report the error and keep the old guest serving.
       Before implementation, document what happens if the new guest's `init()`
       fails, including the fate of any writes it has already made.
-- [ ] Keep the node, datastore and peer transports running. A successful reload
+- [x] Keep the node, datastore and peer transports running. A successful reload
       serves the new guest at the same address. CRDT state survives; guest
       memory and globals do not. Event notifications remain best-effort.
-- [ ] Dispatch each admitted HTTP request to at most one guest instance.
+- [x] Dispatch each admitted HTTP request to at most one guest instance.
       Give in-flight requests a bounded time to finish and never replay them
       automatically. During the switch, new requests may receive `503` before
       guest execution.
 
 **Demo**:
-- [ ] Document `examples/collaborative_todo/` on three nodes. Create a todo
-      through the web UI, see it appear on the other devices, then reload one
-      node with a visibly different UI build. The same URL must serve the new
-      build and still show the existing todos.
+- [x] Document [`examples/collaborative_todo/`](https://github.com/GianIac/numax/tree/v0.1.8/examples/collaborative_todo)
+      on three nodes. Create a todo through the web UI, see it appear on the
+      other devices, then reload one node with a visibly different UI build.
+      The same URL must serve the new build and still show the existing todos.
 
 **Release criteria**:
-- [ ] During concurrent edits on a healthy three-node cluster, reload one guest.
+- [x] During concurrent edits on a healthy three-node cluster, reload one guest.
       Verify that the reload caused no peer disconnect or new handshake, and
       that every node contains all confirmed todo creations after convergence.
-- [ ] Attempt to reload an invalid artifact: the command fails and the old build
+- [x] Attempt to reload an invalid artifact: the command fails and the old build
       still answers. Then load a valid artifact: the new build answers at the
       same address. Verify that a request spanning the switch is not run twice.
-- [ ] For the demo, measure edit-to-visible latency on the other two devices,
+- [x] For the demo, measure edit-to-visible latency on the other two devices,
       including UI refresh time. Target p95 below 500 ms on a documented LAN
       and workload; this is a demo target, not a guarantee for arbitrary networks.
 

@@ -463,8 +463,8 @@ provides bounded-label probe, queue, retry, fanout and gap metrics.
 
 ## Compatibility and limits
 
-Protocol **9** requires an exact version match. A v0.1.5 peer using protocol 5 is
-rejected before admission or CRDT exchange. JSON and Bincode (`wincode`) obey the
+Peers must use the same wire protocol version. A mismatch is rejected
+before admission or CRDT exchange. JSON and Bincode (`wincode`) obey the
 same compatibility policy; preserving legacy public codec bytes does not make
 older peers compatible.
 
@@ -476,4 +476,4 @@ See [Wire Versioning](/numax/design/wire-versioning/) for deployment rules.
 Release-wide loss/partition, rolling-restart and sustained detector criteria
 remain in the [roadmap](/numax/roadmap/). They are separate from these runtime
 contracts. Test procedures and recorded experiments are maintained in the
-[sync manager test guide](https://github.com/GianIac/numax/blob/v0.1.6/crates/nx-core/src/sync_manager/tests/README.md).
+[sync manager test guide](https://github.com/GianIac/numax/blob/main/crates/nx-core/src/sync_manager/tests/README.md).

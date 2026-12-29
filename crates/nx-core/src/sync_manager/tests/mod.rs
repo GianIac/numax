@@ -1800,9 +1800,7 @@ async fn local_gcounter_batch_restarts_with_state_and_replay_metadata() {
 
     drop(handle);
     drop(manager);
-    drop(store);
-
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),
@@ -1963,9 +1961,7 @@ async fn local_gcounter_flush_failure_restarts_with_consistent_replay_state() {
     let (_, op) = parse_durable_op_log_value(&stored_ops[0].1).unwrap();
     drop(handle);
     drop(manager);
-    drop(store);
-
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),
@@ -2101,9 +2097,7 @@ async fn local_pncounter_batch_restarts_with_both_directions_and_replay_metadata
 
     drop(handle);
     drop(manager);
-    drop(store);
-
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),
@@ -2227,9 +2221,7 @@ async fn local_pncounter_flush_failure_blocks_retry_and_recovers_on_restart() {
 
     drop(handle);
     drop(manager);
-    drop(store);
-
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),
@@ -2380,9 +2372,7 @@ async fn local_lww_register_batch_preserves_timestamp_and_replay_after_restart()
 
     drop(handle);
     drop(manager);
-    drop(store);
-
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),
@@ -2532,9 +2522,7 @@ async fn local_lww_register_flush_failure_blocks_retry_and_recovers_on_restart()
 
     drop(handle);
     drop(manager);
-    drop(store);
-
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),
@@ -2619,9 +2607,7 @@ async fn local_lww_register_losing_candidate_still_has_durable_replay_identity()
 
     drop(handle);
     drop(manager);
-    drop(store);
-
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-a"),
         SyncConfig::new(),
@@ -2827,9 +2813,7 @@ async fn local_lww_map_batch_restarts_with_fields_tombstone_and_replay_metadata(
 
     drop(handle);
     drop(manager);
-    drop(store);
-
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),
@@ -3015,9 +2999,7 @@ async fn local_lww_map_flush_failure_blocks_retry_and_recovers_tombstone() {
 
     drop(handle);
     drop(manager);
-    drop(store);
-
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),
@@ -3303,9 +3285,7 @@ async fn local_orset_batch_restarts_with_tags_removals_and_replay_metadata() {
 
     drop(handle);
     drop(manager);
-    drop(store);
-
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),
@@ -3500,9 +3480,7 @@ async fn local_orset_flush_failure_blocks_retry_and_recovers_remove() {
 
     drop(handle);
     drop(manager);
-    drop(store);
-
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),
@@ -3625,7 +3603,7 @@ async fn store_reopen_waits_for_last_database_handle() {
     let store = Arc::new(NxStore::open(directory.path()).unwrap());
     let last_handle = Arc::clone(&store);
     {
-        let mut waiting = Box::pin(wait_for_store_file_release(directory.path()));
+        let mut waiting = std::pin::pin!(wait_for_store_file_release(directory.path()));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(waiting.as_mut().poll(&mut context).is_pending());
         drop(store);
@@ -3702,15 +3680,9 @@ async fn local_rga_batch_restarts_with_parents_tombstones_and_replay_metadata() 
     assert_eq!(manager.seen_ops_next_sequence.load(Ordering::Relaxed), 3);
     assert_eq!(manager.op_log_next_sequence.load(Ordering::Relaxed), 3);
 
-    let store_lifetime = Arc::downgrade(&store);
     drop(handle);
     drop(manager);
-    assert_eq!(Arc::strong_count(&store), 1);
-    drop(store);
-
-    assert_eq!(store_lifetime.strong_count(), 0);
-    wait_for_store_file_release(directory.path()).await.unwrap();
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),
@@ -3877,9 +3849,7 @@ async fn local_rga_flush_failure_blocks_retry_and_recovers_delete() {
 
     drop(handle);
     drop(manager);
-    drop(store);
-
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),
@@ -4070,9 +4040,7 @@ async fn local_batches_recover_all_families_without_volatile_enqueue() {
     drop(sender);
     drop(handle);
     drop(manager);
-    drop(store);
-
-    let store = Arc::new(NxStore::open(directory.path()).unwrap());
+    let store = reopen_local_store(store, directory.path()).await;
     let manager = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),
@@ -4658,8 +4626,7 @@ async fn concurrent_local_successes_wait_for_their_own_flush_and_recover() {
 
     drop(handle);
     drop(manager);
-    drop(store);
-    let reopened = Arc::new(NxStore::open(directory.path()).unwrap());
+    let reopened = reopen_local_store(store, directory.path()).await;
     let hydrated = SyncManager::try_new(
         NodeId::new("local-node"),
         SyncConfig::new(),

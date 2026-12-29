@@ -1,3 +1,4 @@
+pub mod application;
 mod routes;
 
 use std::fmt;

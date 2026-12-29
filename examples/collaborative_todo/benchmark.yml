@@ -1,0 +1,35 @@
+name: numax-todo-benchmark
+
+x-node: &node
+  image: numax-todo-browser:1.55.0
+  pull_policy: never
+  init: true
+  user: pwuser
+  shm_size: 512mb
+  volumes:
+    - ../../target/debug/nx:/opt/nx:ro
+    - ./target/wasm32-unknown-unknown/release/collaborative_todo.wasm:/opt/todo.wasm:ro
+    - ./benchmark.mjs:/opt/benchmark.mjs:ro
+
+services:
+  a:
+    <<: *node
+    build:
+      context: ./src
+      dockerfile_inline: |
+        FROM mcr.microsoft.com/playwright:v1.55.0-noble
+        WORKDIR /opt
+        RUN npm install --no-audit --no-fund --ignore-scripts playwright@1.55.0
+    command: ["node", "/opt/benchmark.mjs", "a"]
+  b:
+    <<: *node
+    depends_on: [a]
+    command: ["node", "/opt/benchmark.mjs", "b", "a"]
+  c:
+    <<: *node
+    depends_on: [a, b]
+    command: ["node", "/opt/benchmark.mjs", "c", "a", "b"]
+
+networks:
+  default:
+    internal: true

@@ -5,13 +5,13 @@ description: Install Numax on Linux, macOS, Windows or with Cargo.
 
 Numax installs the `nx` CLI.
 
-`v0.1.5` is the latest Numax version. It includes static, bootstrap, mDNS,
-DNS-SRV and file-based peer discovery.
+Download a prebuilt binary from the [latest published release](https://github.com/GianIac/numax/releases/latest) or [build/install from source](#install-from-source) with Cargo. A checkout can include features that are not in the published binaries yet.
 
-For `v0.1.5`, the recommended path is:
-
-1. download a prebuilt binary from the GitHub Release;
-2. or build/install from source with Cargo.
+The commands below resolve the release tag once and use it for both the
+archive and its checksums. To reproduce a specific installation, set
+`VERSION` (PowerShell: `$Version`) to the exact tag, including the `v`
+prefix, instead of looking it up. See [Verify a release](#verify-a-release)
+to authenticate the checksum manifest with Cosign.
 
 Package-manager installs such as Homebrew, winget and crates.io are not available yet.
 
@@ -36,62 +36,47 @@ rustup target add wasm32-unknown-unknown
 
 ---
 
-## Linux
+## Linux and macOS
 
-Use the Linux x86_64 musl build:
+In Bash, select the release once before running the commands for your platform:
 
 ```bash
-VERSION=v0.1.5
+LATEST_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' \
+  https://github.com/GianIac/numax/releases/latest)" &&
+VERSION="${LATEST_URL##*/}"
+```
+
+### Linux
+
+Use the Linux x86_64 musl build. For ARM64, change `TARGET` to
+`aarch64-unknown-linux-musl` before running the block.
+
+```bash
 TARGET=x86_64-unknown-linux-musl
-ARCHIVE="numax-${VERSION}-${TARGET}.tar.gz"
+ARCHIVE="numax-${VERSION:?Select a release first}-${TARGET}.tar.gz"
 
-curl -LO "https://github.com/GianIac/numax/releases/download/${VERSION}/${ARCHIVE}"
-curl -LO "https://github.com/GianIac/numax/releases/download/${VERSION}/SHA256SUMS"
-
-grep " ${ARCHIVE}$" SHA256SUMS | sha256sum -c -
-tar -xzf "${ARCHIVE}"
-sudo install -m 755 "numax-${VERSION}-${TARGET}/nx" /usr/local/bin/nx
-
+curl -fLO "https://github.com/GianIac/numax/releases/download/${VERSION}/${ARCHIVE}" &&
+curl -fLO "https://github.com/GianIac/numax/releases/download/${VERSION}/SHA256SUMS" &&
+grep -F "  ${ARCHIVE}" SHA256SUMS | sha256sum -c - &&
+tar -xzf "${ARCHIVE}" &&
+sudo install -m 755 "numax-${VERSION}-${TARGET}/nx" /usr/local/bin/nx &&
 nx --version
 ```
 
-For ARM64 Linux, use `TARGET=aarch64-unknown-linux-musl`.
+### macOS
 
----
-
-## macOS
-
-Apple Silicon:
+Use the Apple Silicon build. For Intel Macs, change `TARGET` to
+`x86_64-apple-darwin` before running the block.
 
 ```bash
-VERSION=v0.1.5
 TARGET=aarch64-apple-darwin
-ARCHIVE="numax-${VERSION}-${TARGET}.tar.gz"
+ARCHIVE="numax-${VERSION:?Select a release first}-${TARGET}.tar.gz"
 
-curl -LO "https://github.com/GianIac/numax/releases/download/${VERSION}/${ARCHIVE}"
-curl -LO "https://github.com/GianIac/numax/releases/download/${VERSION}/SHA256SUMS"
-
-grep " ${ARCHIVE}$" SHA256SUMS | shasum -a 256 -c -
-tar -xzf "${ARCHIVE}"
-sudo install -m 755 "numax-${VERSION}-${TARGET}/nx" /usr/local/bin/nx
-
-nx --version
-```
-
-Intel Mac:
-
-```bash
-VERSION=v0.1.5
-TARGET=x86_64-apple-darwin
-ARCHIVE="numax-${VERSION}-${TARGET}.tar.gz"
-
-curl -LO "https://github.com/GianIac/numax/releases/download/${VERSION}/${ARCHIVE}"
-curl -LO "https://github.com/GianIac/numax/releases/download/${VERSION}/SHA256SUMS"
-
-grep " ${ARCHIVE}$" SHA256SUMS | shasum -a 256 -c -
-tar -xzf "${ARCHIVE}"
-sudo install -m 755 "numax-${VERSION}-${TARGET}/nx" /usr/local/bin/nx
-
+curl -fLO "https://github.com/GianIac/numax/releases/download/${VERSION}/${ARCHIVE}" &&
+curl -fLO "https://github.com/GianIac/numax/releases/download/${VERSION}/SHA256SUMS" &&
+grep -F "  ${ARCHIVE}" SHA256SUMS | shasum -a 256 -c - &&
+tar -xzf "${ARCHIVE}" &&
+sudo install -m 755 "numax-${VERSION}-${TARGET}/nx" /usr/local/bin/nx &&
 nx --version
 ```
 
@@ -102,16 +87,17 @@ nx --version
 Open PowerShell:
 
 ```powershell
-$Version = "v0.1.5"
+$Version = (Invoke-RestMethod -ErrorAction Stop -Uri "https://api.github.com/repos/GianIac/numax/releases/latest").tag_name
+if (-not $Version) { throw "No release tag returned" }
 $Target = "x86_64-pc-windows-msvc"
 $Archive = "numax-$Version-$Target.zip"
 $Base = "https://github.com/GianIac/numax/releases/download/$Version"
 $InstallDir = "$env:USERPROFILE\.numax\bin"
 
-Invoke-WebRequest "$Base/$Archive" -OutFile $Archive
-Invoke-WebRequest "$Base/SHA256SUMS" -OutFile "SHA256SUMS"
+Invoke-WebRequest "$Base/$Archive" -OutFile $Archive -ErrorAction Stop
+Invoke-WebRequest "$Base/SHA256SUMS" -OutFile "SHA256SUMS" -ErrorAction Stop
 
-$Expected = ((Select-String -Path "SHA256SUMS" -Pattern $Archive).Line -split "\s+")[0].ToLower()
+$Expected = ((Select-String -Path "SHA256SUMS" -Pattern ("  " + [regex]::Escape($Archive) + "$")).Line -split "\s+")[0].ToLower()
 $Actual = (Get-FileHash $Archive -Algorithm SHA256).Hash.ToLower()
 if ($Actual -ne $Expected) { throw "Checksum mismatch for $Archive" }
 
@@ -207,32 +193,28 @@ nx run path/to/module.wasm \
 
 ## Verify a release
 
-The latest Numax release signs `SHA256SUMS` with Sigstore Cosign. The manifest
+The release workflow signs `SHA256SUMS` with Sigstore Cosign. The manifest
 covers every binary archive and target-specific CycloneDX SBOM published with
 the release.
 
 Install [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/),
-then verify the workflow identity before checking an artifact:
+then [select a release](#linux-and-macos) and verify the workflow identity
+before checking an artifact. This example uses Linux x86_64:
 
 ```bash
-LATEST_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' \
-  https://github.com/GianIac/numax/releases/latest)"
-VERSION="${LATEST_URL##*/}"
 TARGET=x86_64-unknown-linux-musl
-ARCHIVE="numax-${VERSION}-${TARGET}.tar.gz"
+ARCHIVE="numax-${VERSION:?Select a release first}-${TARGET}.tar.gz"
 IDENTITY="https://github.com/GianIac/numax/.github/workflows/release.yml@refs/tags/${VERSION}"
 
-curl -LO "https://github.com/GianIac/numax/releases/download/${VERSION}/${ARCHIVE}"
-curl -LO "https://github.com/GianIac/numax/releases/download/${VERSION}/SHA256SUMS"
-curl -LO "https://github.com/GianIac/numax/releases/download/${VERSION}/SHA256SUMS.sigstore.json"
-
+curl -fLO "https://github.com/GianIac/numax/releases/download/${VERSION}/${ARCHIVE}" &&
+curl -fLO "https://github.com/GianIac/numax/releases/download/${VERSION}/SHA256SUMS" &&
+curl -fLO "https://github.com/GianIac/numax/releases/download/${VERSION}/SHA256SUMS.sigstore.json" &&
 cosign verify-blob \
   --bundle SHA256SUMS.sigstore.json \
   --certificate-identity "${IDENTITY}" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  SHA256SUMS
-
-grep " ${ARCHIVE}$" SHA256SUMS | sha256sum -c -
+  SHA256SUMS &&
+grep -F "  ${ARCHIVE}" SHA256SUMS | sha256sum -c -
 ```
 
 ---

@@ -101,6 +101,15 @@ jobs:
           rustflags: ""
       - name: Run tests
         run: cargo test --workspace --verbose
+      # Linux runs this ignored test in cli-smoke.
+      - name: Run three-node Collaborative Todo reload
+        if: matrix.os == 'macos-latest' || matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path examples/collaborative_todo/Cargo.toml
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path examples/collaborative_todo/Cargo.toml --features alternate-ui --target-dir target/collaborative-todo-v2
+          cargo test --locked -p nx-cli --test multiprocess_smoke -- --ignored --exact collaborative_todo_converges_during_three_node_reload --nocapture
       - name: Run multicast mDNS check
         if: matrix.os == 'macos-latest'
         env:
@@ -113,7 +122,6 @@ jobs:
       - name: Build three-node mDNS guests
         if: matrix.os == 'macos-latest'
         run: |
-          rustup target add wasm32-unknown-unknown
           cargo build --locked --release --target wasm32-unknown-unknown \
             --manifest-path examples/discovery_lan/Cargo.toml \
             --target-dir examples/discovery_lan/target/reader
@@ -176,6 +184,12 @@ jobs:
         run: |
           examples/guest_zig/build.sh
           node examples/guest_zig/test.mjs
+      - name: Build and test AssemblyScript guest
+        working-directory: examples/guest_assemblyscript
+        run: |
+          npm ci
+          npm run build
+          npm test
 
   cli-smoke:
     name: CLI Multi-process Smoke
@@ -197,6 +211,10 @@ jobs:
         run: |
           cargo build --locked --release --target wasm32-unknown-unknown --manifest-path examples/distributed_inventory/Cargo.toml
           cargo build --locked --release --target wasm32-unknown-unknown --manifest-path examples/reactive_dashboard/Cargo.toml --example inventory_watch
+      - name: Build both Collaborative Todo guests for the reload test
+        run: |
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path examples/collaborative_todo/Cargo.toml
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path examples/collaborative_todo/Cargo.toml --features alternate-ui --target-dir target/collaborative-todo-v2
       - name: Build previous release binary
         run: |
           expected_commit=471a2281d0ffc8b7a3c20550320854812b8af726

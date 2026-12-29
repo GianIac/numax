@@ -14,6 +14,22 @@ You can run a single node with nothing but CLI flags, or describe a full cluster
 with a TOML file and override individual fields at launch time. The same node
 configuration is accepted by both `nx run` and `nx serve`.
 
+## Contents
+
+- [Generating a config file](#generating-a-config-file)
+- [Full default file](#full-default-file)
+- [`[storage]`](#storage)
+- [`[network]`](#network)
+- [`[tls]`](#tls)
+- [`[observability]`](#observability)
+- [`[management]`](#management)
+- [`[limits]`](#limits)
+- [`[discovery]`](#discovery)
+- [Environment variables](#environment-variables)
+- [Duration format](#duration-format)
+- [Two-node setup pattern](#two-node-setup-pattern)
+- [Related](#related)
+
 ---
 
 ## Generating a config file

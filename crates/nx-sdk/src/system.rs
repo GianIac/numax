@@ -73,7 +73,8 @@ fn decode_capability_list(bytes: &[u8]) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Host API capabilities available in the current runtime.
+/// Host imports implemented by the runtime, not permissions granted to the guest.
+/// For example, `http_respond` is listed even when HTTP serving is disabled.
 #[must_use = "this SDK call can fail; handle the Result"]
 pub fn host_capabilities() -> Result<Vec<String>> {
     let bytes = read_dynamic(|out_ptr, out_cap| unsafe {

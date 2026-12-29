@@ -2088,13 +2088,14 @@ dependencies = [
 
 [[package]]
 name = "nx-api"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "http-body-util",
+ "httparse",
  "hyper",
  "hyper-util",
  "nx-core",
@@ -2110,7 +2111,7 @@ dependencies = [
 
 [[package]]
 name = "nx-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -2119,17 +2120,19 @@ dependencies = [
  "nx-api",
  "nx-core",
  "owo-colors",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "nx-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2154,7 +2157,7 @@ dependencies = [
 
 [[package]]
 name = "nx-net"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "hex",
  "nx-sync",
@@ -2175,11 +2178,11 @@ dependencies = [
 
 [[package]]
 name = "nx-sdk"
-version = "0.1.7"
+version = "0.1.8"
 
 [[package]]
 name = "nx-store"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "sled",
  "tempfile",
@@ -2188,7 +2191,7 @@ dependencies = [
 
 [[package]]
 name = "nx-sync"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "proptest",
  "serde",

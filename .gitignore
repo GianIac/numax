@@ -38,3 +38,4 @@ fuzz/coverage/
 /examples/distributed_ants/runs/
 /examples/distributed_magnets/runs/
 __pycache__/
+.DS_Store

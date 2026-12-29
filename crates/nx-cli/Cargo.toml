@@ -1,6 +1,6 @@
 [package]
 name = "nx-cli"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 license.workspace = true
 
@@ -13,14 +13,20 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 console-subscriber = { version = "0.5", optional = true }
-nx-core = { version = "0.1.7", path = "../nx-core" }
-nx-api = { version = "0.1.7", path = "../nx-api" }
+nx-core = { version = "0.1.8", path = "../nx-core" }
+nx-api = { version = "0.1.8", path = "../nx-api" }
 owo-colors = { version = "4", features = ["supports-colors"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
 toml = "1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_System_Threading"] }
 
 [[bin]]
 name = "nx"

@@ -22,8 +22,8 @@ hero:
 
 Numax is a small, portable runtime for distributed applications.
 You write a WebAssembly module. Numax runs it in a sandbox, gives it a local
-key/value store, and keeps that state in sync across nodes using CRDTs and
-gossip. WASM execution is powered by Wasmtime.
+key/value store, and replicates explicit CRDT updates across nodes using
+gossip. Ordinary key/value writes stay local. Wasmtime runs the guest.
 
 
 ## Three things, only three
@@ -77,15 +77,24 @@ Numax is probably one of the simplest tools you have for the job today.
 Serious, silly, half-finished - doesn't matter.
 If you wrote it, we'd love to see it on the [**Showcase**](/numax/showcase/).
 
+## Run a local-first web app
+
+Run a module once or keep it running to [respond to events](/numax/design/event-model/).
+With `nx run --serve-http`, the guest also [serves HTTP](/numax/design/http-serving/)
+on loopback by default. Nodes can discover peers dynamically and use SWIM
+membership and K-fanout gossip to exchange updates.
+
+In [Collaborative Todo](/numax/roadmap/#roadmap-v018),
+create a todo and watch it appear on two other nodes. Then [reload one guest](/numax/design/hot-reload/)
+to change its UI at the same URL. HTTP can pause briefly, but the node keeps
+its peer connections and confirmed CRDT writes.
+
 ## Where we're going
 
 The `0.1.x` line is a series of small, stable steps toward **`v0.2.0`** -
 the version we want to recommend without footnotes, for any criticality.
 The compass:
 
-- **Dynamic peer discovery** - mDNS, DNS-SRV, file-watch, then SWIM membership and adaptive K-fanout gossip. No more `--peer 1.2.3.4` everywhere.
-- **Reactive modules** - long-running event loops with `on_remote_op`, `on_tick`, `on_peer_connected`, `on_message`, and HTTP handlers. `run()` one-shot stays, but it stops being the only model.
-- **Hot reload** - replace a module live without dropping peer connections or losing CRDT state.
 - **Capability-based security** - per-module policies with deny-by-default capabilities and resource quotas (CPU, memory, ops/s, bytes/s). Multi-tenant safe.
 - **Operability** - snapshot, restore, replay, diff, op-log compaction, deterministic mode for reproducible debugging.
 - **Built-in dashboard and TUI** - six focused views for cluster, CRDTs, op flow, convergence health, throughput and modules, plus a `nx top` TUI for SSH-only setups.
