@@ -147,6 +147,7 @@ impl Default for RuntimeConfig {
 
 /// Host status associated with the Store.
 pub struct HostState {
+    pub(crate) kv_slot: Arc<tokio::sync::Semaphore>,
     pub(crate) http_response: http::Submission,
     pub(crate) callback_bytes: Option<Vec<u8>>,
     pub wasi: Option<p1::WasiP1Ctx>,
@@ -158,6 +159,7 @@ pub struct HostState {
 }
 
 pub(crate) struct RuntimeExecutor {
+    kv_slot: Arc<tokio::sync::Semaphore>,
     engine: Engine,
     _epoch_ticker: EpochTicker,
     linker: Linker<HostState>,
@@ -264,6 +266,7 @@ impl Runtime {
         };
 
         let executor = Arc::new(RuntimeExecutor {
+            kv_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             _epoch_ticker: EpochTicker::start(engine.clone())?,
             engine,
             linker,
@@ -353,6 +356,13 @@ impl Runtime {
             tracing::debug!("shutdown: no sync configured, skipping sync manager");
         }
 
+        // A cancelled guest can leave an already submitted KV operation in flight.
+        // Close admission while holding its slot, before starting the final flush.
+        let slot = &self.executor.kv_slot;
+        if !slot.is_closed() {
+            let _permit = slot.acquire().await?;
+            slot.close();
+        }
         let flush = self.final_flush.get_or_insert_with(|| {
             let store = Arc::clone(&self.store);
             tokio::task::spawn_blocking(move || {
@@ -562,6 +572,7 @@ impl RuntimeExecutor {
             let wasi = WasiCtx::builder().inherit_stdio().inherit_args().build_p1();
 
             HostState {
+                kv_slot: self.kv_slot.clone(),
                 wasi: Some(wasi),
                 callback_bytes: None,
                 http_response: Default::default(),
@@ -572,6 +583,7 @@ impl RuntimeExecutor {
             }
         } else {
             HostState {
+                kv_slot: self.kv_slot.clone(),
                 wasi: None,
                 callback_bytes: None,
                 http_response: Default::default(),

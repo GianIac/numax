@@ -544,6 +544,235 @@ mod tests {
         (directory, runtime)
     }
 
+    async fn pause_exclusive_flush(
+        runtime: &Runtime,
+    ) -> (mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
+        let store = runtime.store.clone();
+        let (reached, paused) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        store.pause_next_flush(reached, wait);
+        let flush = std::thread::spawn(move || {
+            store.acquire_write_lease().unwrap().flush().unwrap();
+        });
+        let (ready, started) = oneshot::channel();
+        let watchdog = std::thread::spawn(move || {
+            paused.recv_timeout(STARTUP_TIMEOUT).unwrap();
+            ready.send(()).unwrap();
+            // Release even if synchronous guest I/O blocks the only Tokio worker.
+            let progressed = released.recv_timeout(STARTUP_TIMEOUT).is_ok();
+            resume.send(()).unwrap();
+            flush.join().unwrap();
+            progressed
+        });
+        started.await.unwrap();
+        (release, watchdog)
+    }
+
+    fn writing_guest(hook: &str) -> String {
+        let write = |name| if hook == name { "call $write" } else { "" };
+        format!(
+            r#"(module
+            (import "nx" "db_set" (func $set (param i32 i32 i32 i32) (result i32)))
+            (import "nx" "http_respond" (func $reply (param i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "pending")
+            (data (i32.const 16) "\01\c8\00\00\00\00\00\00\00")
+            (func $write (drop (call $set (i32.const 0) (i32.const 7) (i32.const 0) (i32.const 7))))
+            (func (export "init") {})
+            (func (export "shutdown") {})
+            (func (export "on_request") (param i32)
+                {}
+                (drop (call $reply (i32.const 16) (i32.const 9)))))"#,
+            write("init"),
+            write("shutdown"),
+            write("on_request")
+        )
+    }
+
+    #[tokio::test]
+    async fn stalled_kv_write_preserves_http_deadline_and_final_flush_order() {
+        let (directory, mut runtime) = runtime();
+        let dispatch = runtime
+            .start_http_guest(writing_guest("on_request").as_bytes())
+            .await
+            .unwrap();
+        let (release, watchdog) = pause_exclusive_flush(&runtime).await;
+        let before = runtime.store.completed_flushes();
+        let request = dispatch
+            .admit(
+                "POST",
+                "/",
+                &[],
+                tokio::time::Instant::now() + STARTUP_TIMEOUT,
+            )
+            .unwrap();
+        let answer = timeout(CALLBACK_TIMEOUT * 2, request.dispatch()).await;
+        assert!(
+            matches!(answer, Ok(Err(504))),
+            "stalled callback failed to time out"
+        );
+        assert!(runtime.store.active_flush().is_some());
+        assert_eq!(runtime.executor.kv_slot.available_permits(), 0);
+        assert!(matches!(
+            dispatch.admit(
+                "GET",
+                "/",
+                &[],
+                tokio::time::Instant::now() + STARTUP_TIMEOUT
+            ),
+            Err(503)
+        ));
+        let error = runtime
+            .shutdown_with_timeout(Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("shutdown timed out"));
+        assert!(runtime.final_flush.is_none());
+        release.send(()).unwrap();
+        assert!(watchdog.join().unwrap());
+        runtime.shutdown().await.unwrap();
+        assert_eq!(runtime.store.completed_flushes(), before + 2);
+        drop(runtime);
+        let reopened = nx_store::Store::open(directory.path()).unwrap();
+        assert_eq!(
+            reopened.get(b"pending").unwrap().as_deref(),
+            Some(&b"pending"[..])
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_kv_shutdown_warns_and_replacement_serves_without_replaying_waiters() {
+        let (_directory, mut runtime) = runtime();
+        let dispatch = runtime
+            .start_http_guest(writing_guest("shutdown").as_bytes())
+            .await
+            .unwrap();
+        let replacement = writing_guest("");
+        runtime.executor.compile(replacement.as_bytes()).unwrap();
+        let (release, watchdog) = pause_exclusive_flush(&runtime).await;
+        let warning = runtime
+            .reload_reactive_guest(replacement.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(warning.to_string().contains("shutdown timed out"));
+        assert!(runtime.store.active_flush().is_some());
+        let reply = dispatch
+            .admit(
+                "GET",
+                "/",
+                &[],
+                tokio::time::Instant::now() + STARTUP_TIMEOUT,
+            )
+            .unwrap()
+            .dispatch()
+            .await
+            .unwrap();
+        assert_eq!(reply.response.status, 200);
+        assert_eq!(runtime.executor.kv_slot.available_permits(), 0);
+
+        // A second write waiting for the slot must not survive cancellation.
+        let waiting = br#"(module
+            (import "nx" "db_set" (func $set (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1) (data (i32.const 0) "queued")
+            (func (export "run") (drop (call $set (i32.const 0) (i32.const 6) (i32.const 0) (i32.const 6)))))"#;
+        runtime.executor.compile(waiting).unwrap();
+        assert!(
+            timeout(Duration::from_millis(100), runtime.run_module(waiting))
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert!(watchdog.join().unwrap());
+        runtime.shutdown().await.unwrap();
+        assert!(runtime.store.exists(b"pending").unwrap());
+        assert!(!runtime.store.exists(b"queued").unwrap());
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_reload_while_waiting_for_active_kv_callback() {
+        let (_directory, mut runtime) = runtime();
+        let dispatch = runtime
+            .start_http_guest(writing_guest("on_request").as_bytes())
+            .await
+            .unwrap();
+        let replacement = writing_guest("");
+        runtime.executor.compile(replacement.as_bytes()).unwrap();
+        let (release, watchdog) = pause_exclusive_flush(&runtime).await;
+        let admit = || {
+            dispatch.admit(
+                "GET",
+                "/",
+                &[],
+                tokio::time::Instant::now() + STARTUP_TIMEOUT,
+            )
+        };
+        let active = tokio::spawn(admit().unwrap().dispatch());
+        timeout(CALLBACK_TIMEOUT, async {
+            while runtime.executor.kv_slot.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::select! {
+            result = runtime.reload_reactive_guest(replacement.as_bytes()) => panic!("unexpected reload: {result:?}"),
+            () = async {
+                while admit().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert!(!active.is_finished());
+        release.send(()).unwrap();
+        runtime.shutdown().await.unwrap();
+        assert!(watchdog.join().unwrap());
+        assert_eq!(active.await.unwrap().unwrap().response.status, 200);
+        assert!(matches!(admit(), Err(503)));
+        assert!(runtime.store.exists(b"pending").unwrap());
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_stalled_reload_never_publishes_the_replacement() {
+        for (old, new) in [("", "init"), ("shutdown", "")] {
+            let (_directory, mut runtime) = runtime();
+            let dispatch = runtime
+                .start_http_guest(writing_guest(old).as_bytes())
+                .await
+                .unwrap();
+            let replacement = writing_guest(new);
+            let (release, watchdog) = pause_exclusive_flush(&runtime).await;
+            let slot = runtime.executor.kv_slot.clone();
+            tokio::select! {
+                result = runtime.reload_reactive_guest(replacement.as_bytes()) => panic!("unexpected reload: {result:?}"),
+                () = async {
+                    while slot.available_permits() != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+            assert!(matches!(
+                dispatch.admit(
+                    "GET",
+                    "/",
+                    &[],
+                    tokio::time::Instant::now() + STARTUP_TIMEOUT
+                ),
+                Err(503)
+            ));
+            let release_flush = async {
+                tokio::task::yield_now().await;
+                release.send(()).unwrap();
+            };
+            let (shutdown, ()) = tokio::join!(runtime.shutdown(), release_flush);
+            shutdown.unwrap();
+            assert!(watchdog.join().unwrap());
+            assert!(runtime.reactive.is_none());
+            assert!(runtime.store.exists(b"pending").unwrap());
+        }
+    }
+
     async fn exercise_reload_cache(phases: [usize; 5]) {
         let (_directory, mut runtime) = runtime();
         let guest = |id: usize, init: &str, signature: &str| {
