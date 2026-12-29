@@ -123,9 +123,17 @@ registration does not establish a remote identity or data readiness. See the
 
 ### Module compilation cache
 
-Modules are compiled once and cached in a `Mutex<HashMap<[u8; 32], Module>>`, keyed by
-the blake3 hash of the raw bytes. Repeated calls to `run_module` with the same bytes skip
-compilation entirely. The cache lives for the lifetime of the `Runtime`.
+The runtime shares a BLAKE3-keyed least-recently-used cache across one-shot
+execution, reactive startup and reload. It retains at most 16 modules and
+64 MiB of compiled images, measured using Wasmtime's `Module::image_range()`.
+Larger modules bypass the cache without evicting other entries. A candidate
+that compiles but fails export validation or `init()` uses the same bounded
+cache. Eviction releases only the cache's reference, not a running instance.
+
+Compilation happens outside the cache lock. Concurrent misses may each incur
+compilation cost and count as misses, but reuse the entry if another thread
+inserted it in the meantime. Compilations in progress, active instances and
+other runtime allocations are not covered by the image budget.
 
 Registered Management API modules are separate persistent local artifacts. The
 registry stores their bytes and metadata under the reserved `__nx/modules/`

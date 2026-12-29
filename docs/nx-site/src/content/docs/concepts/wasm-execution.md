@@ -49,11 +49,15 @@ store.limiter(|state| &mut state.limits);
 When `run_module(wasm_bytes)` is called:
 
 1. The blake3 hash of the bytes is computed.
-2. The module cache (`Mutex<HashMap<[u8; 32], Module>>`) is checked. If a compiled module for this hash exists, it is reused.
+2. A cache hit reuses the compiled module and marks it as most recently used.
 3. If not, `Module::new(&engine, wasm_bytes)` compiles and validates the binary. Wasmtime performs full structural and type validation at this point. Invalid modules are rejected before instantiation.
-4. The compiled module is inserted into the cache under its hash.
+4. Eligible modules are cached under their hash. Concurrent misses can compile
+   in parallel, but the cache retains only one module per hash.
 
-The cache lives for the lifetime of the `Runtime`. Running the same binary a thousand times costs one compilation. Different binaries with the same hash (impossible with blake3) would share a module, but in practice each distinct binary gets its own cache entry.
+One-shot execution and reactive guests share a per-runtime cache. It evicts
+least recently used entries to stay within **16 modules and 64 MiB of compiled
+images**. A larger image runs uncached. Eviction does not stop an active
+guest. These limits do not bound total process memory or guest linear memory.
 
 ---
 
