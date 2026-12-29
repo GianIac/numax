@@ -187,6 +187,14 @@ needs a bounded raw head buffer, independent of the decoded field budget.
    failed. Bound response transmission by the remaining deadline; close the
    connection if a response has already started and cannot finish in time.
 
+Guest `db_*` calls use the blocking storage executor, with one operation
+at a time per runtime across reactive and one-shot guests. The callback
+deadline includes waiting for that slot and for storage. Cancellation while
+waiting for the slot submits no work. Once submitted, an operation can finish
+after a `504`: the worker does not wait for it to release a storage lock
+before reporting the timeout. Do not infer rollback or retry the write.
+The storage job owns its inputs and slot, never a guest memory reference.
+
 The 32 MiB payload pool reserves space for two maximum encoded responses.
 Before entering Wasm the worker reserves one maximum reply, then releases
 unused body capacity on return. Slow writers retain their reservation until

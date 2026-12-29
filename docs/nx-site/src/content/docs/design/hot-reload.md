@@ -106,9 +106,19 @@ remain committed and eligible for normal replication. Other effects already
 performed, such as a message sent by a host call, are not undone either.
 Do not claim that restoring the old guest restores the previous datastore.
 
+An ordinary guest KV operation submitted before cancellation can still
+complete after its guest stops. It keeps the runtime's KV slot until it
+returns, so later `db_*` calls cannot overtake it. This does not prevent a
+replacement from serving requests that need no KV access. A timeout in the
+old `shutdown()` is reported as a warning, not a replay or a rollback.
+
 Node shutdown takes precedence. Stop accepting reloads, cancel preparation
 or startup before publication, and do not reopen admission on a shutting-down
 node. Once the replacement is published it is the active guest for normal
 shutdown. Bound finalization and clean up both guest generations and the
 control socket without restarting node services. A compilation already
 running off the async executor may finish, but must not install a guest.
+Before the final datastore flush, the runtime drains guest KV work and closes
+KV admission. If the shutdown deadline expires first, shutdown reports a
+timeout; it does not claim that the write or final flush completed. The
+deadline bounds the wait, not the lifetime of blocking OS I/O.
