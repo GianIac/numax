@@ -88,7 +88,8 @@ impl Application {
                 let result = tokio::select! {
                     biased;
                     read = socket.peek(&mut probe) => {
-                        if read? == 0 { return Ok(()); }
+                        // EOF after a complete request can be a valid TCP write half-close.
+                        read?;
                         dispatch.await
                     },
                     result = &mut dispatch => result,
@@ -424,7 +425,82 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_guest_disconnect_and_reply_pressure() {
+    async fn http_guest_half_close_preserves_complete_requests() {
+        let (_directory, mut runtime) = runtime();
+        let guest = br#"(module
+            (import "nx" "http_respond" (func $reply (param i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "init")) (func (export "shutdown"))
+            (data (i32.const 0) "\01\c8\00\00\00\01\00\00\000")
+            (func (export "on_request") (param i32)
+                (i32.store8 (i32.const 9) (i32.add (i32.load8_u (i32.const 9)) (i32.const 1)))
+                (drop (call $reply (i32.const 0) (i32.const 10)))))"#;
+        let app = Application::new(runtime.start_http_guest(guest).await.unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let request = b"GET / HTTP/1.1\r\nHost: local\r\n\r\n";
+        let post = b"POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\nab";
+        let connect = async |bytes: &[u8]| {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            client.write_all(bytes).await.unwrap();
+            server.readable().await.unwrap();
+            (client, server)
+        };
+        let read = async |mut client: TcpStream| {
+            let mut response = Vec::new();
+            timeout(DEADLINE, client.read_to_end(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            response
+        };
+        let (mut client, server) = connect(request).await;
+        client.shutdown().await.unwrap();
+        app.serve_connection(server).await.unwrap();
+        let response = read(client).await;
+        assert!(response.starts_with(b"HTTP/1.1 200 ") && response.ends_with(b"\r\n\r\n1"));
+
+        let (mut client, server) = connect(&post[..post.len() - 1]).await;
+        client.shutdown().await.unwrap();
+        app.serve_connection(server).await.unwrap();
+        assert!(read(client).await.starts_with(b"HTTP/1.1 400 "));
+
+        let (mut client, server) = connect(post).await;
+        client.shutdown().await.unwrap();
+        // Queue a predecessor without yielding to the single-threaded guest worker.
+        let mut first = Box::pin(
+            app.guest
+                .admit("GET", "/", &[], Instant::now() + DEADLINE)
+                .unwrap()
+                .dispatch(),
+        );
+        let mut queued = Box::pin(app.serve_connection(server));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(queued.as_mut().poll(&mut cx).is_pending());
+        let (first, served) = tokio::join!(first, queued);
+        assert_eq!(first.unwrap().response.body, b"2");
+        served.unwrap();
+        let response = read(client).await;
+        assert!(response.starts_with(b"HTTP/1.1 200 ") && response.ends_with(b"\r\n\r\n3"));
+
+        // The body read belongs to the old generation, even if it finishes after reload.
+        let (mut client, server) = connect(&post[..post.len() - 1]).await;
+        let mut reading = Box::pin(app.serve_connection(server));
+        assert!(reading.as_mut().poll(&mut cx).is_pending());
+        runtime.reload_reactive_guest(guest).await.unwrap();
+        client.write_all(b"b").await.unwrap();
+        client.shutdown().await.unwrap();
+        reading.await.unwrap();
+        assert!(read(client).await.starts_with(b"HTTP/1.1 503 "));
+        assert!(exchange(&app, request).await.ends_with(b"\r\n\r\n1"));
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_guest_cancelled_waiter_and_reply_pressure() {
         let (_directory, mut runtime) = runtime();
         let guest = br#"(module
             (import "nx" "http_respond" (func $reply (param i32 i32) (result i32)))
@@ -435,35 +511,20 @@ mod tests {
                 (i32.store8 (i32.const 9) (i32.add (i32.load8_u (i32.const 9)) (i32.const 1)))
                 (drop (call $reply (i32.const 0) (i32.const 4194313)))))"#;
         let app = Application::new(runtime.start_http_guest(guest).await.unwrap());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (connection, _) = listener.accept().await.unwrap();
-        client
-            .write_all(b"GET / HTTP/1.1\r\nHost: local\r\n\r\n")
-            .await
-            .unwrap();
-        drop(client);
-        timeout(DEADLINE, async {
-            while !connection
-                .ready(tokio::io::Interest::READABLE)
-                .await
-                .unwrap()
-                .is_read_closed()
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        app.serve_connection(connection).await.unwrap();
         let send = || {
             app.guest
                 .admit("GET", "/", &[], Instant::now() + DEADLINE)
                 .unwrap()
                 .dispatch()
         };
+        let mut cancelled = Box::pin(send());
+        assert!(
+            cancelled
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        drop(cancelled);
         let first = send().await.unwrap();
         assert_eq!(first.response.body.len(), http::RESPONSE_BODY);
         assert_eq!(first.response.body[0], 1);

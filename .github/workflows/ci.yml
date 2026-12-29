@@ -197,6 +197,10 @@ jobs:
         run: |
           cargo build --locked --release --target wasm32-unknown-unknown --manifest-path examples/distributed_inventory/Cargo.toml
           cargo build --locked --release --target wasm32-unknown-unknown --manifest-path examples/reactive_dashboard/Cargo.toml --example inventory_watch
+      - name: Build both Collaborative Todo guests for the reload test
+        run: |
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path examples/collaborative_todo/Cargo.toml
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path examples/collaborative_todo/Cargo.toml --features alternate-ui --target-dir target/collaborative-todo-v2
       - name: Build previous release binary
         run: |
           expected_commit=471a2281d0ffc8b7a3c20550320854812b8af726

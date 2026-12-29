@@ -170,8 +170,13 @@ needs a bounded raw head buffer, independent of the decoded field budget.
    Stop at the first exceeded limit. Never collect an unbounded body to check
    its size afterward. Release reservations when their buffers are dropped.
 3. Queue complete requests in FIFO order, each with its own deadline and
-   reply channel. An expired or disconnected waiter loses its place without
-   entering Wasm. Do not spawn a guest task per request.
+   reply channel. Skip expired requests and requests whose reply channel
+   closed before dispatch. Do not spawn a guest task per request.
+   EOF before the request is complete means invalid framing (`400`).
+   After a complete request, TCP EOF alone is not cancellation: a client
+   can close its write side and still read the response. Keep the request
+   queued under its original deadline. A transport error observed while
+   waiting can cancel the waiter; a graceful close cannot reliably do so.
 4. Dispatch on the existing reactive worker in the same Wasmtime `Store`.
    Stop takes priority. When both classes remain ready, alternate one HTTP
    request and one event, preserving event queue order and timer coalescing.
@@ -222,19 +227,3 @@ admission before switching, reject new work with `503` and never transfer
 an executing request to the replacement. See the
 [hot reload contract](../hot-reload/) for the local operator channel, queued
 requests and failed replacement initialization.
-
-## Acceptance tests
-
-- Drive a real Wasm guest over HTTP. Verify routing, raw queries, repeated
-  headers, binary bodies, `HEAD`, empty responses and management isolation.
-  Check missing grants, external binds without opt-in and invalid exports.
-- Decode the same ABI fixtures in the host and SDK. Test invalid offsets,
-  overflow, truncation, duplicate submissions and a trap after submission.
-- Exercise exact limits and one byte over, including chunked requests and
-  slow readers. Check that released capacity admits a subsequent request.
-- Hold a callback behind an observable barrier. Fill the queue, expire or
-  disconnect a waiter and verify that its handler never runs. Under sustained
-  traffic, observe both HTTP and event progress without overlapping calls.
-- Run a CPU-bound handler past its deadline. Verify the error, closure of
-  subscriptions, completion of pending replies and continued node operation.
-  Recheck existing one-shot and reactive guests without HTTP.
