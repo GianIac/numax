@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use nx_sync::{LwwMap, NodeId, ORSet, Rga};
+use nx_sync::{LwwMap, NodeId, ORSet, PNCounter, Rga};
 use proptest::prelude::*;
 
 const PROPERTY_CASES: u32 = 256;
@@ -222,6 +222,53 @@ fn build_rga(specs: &[RgaSpec], namespace: &str) -> Rga {
     apply_rga_events(&events)
 }
 
+#[derive(Clone, Debug)]
+enum PNAction {
+    Increment { node: u8, delta: u64 },
+    Decrement { node: u8, delta: u64 },
+}
+
+// Full-range deltas reach slot saturation and the i64 clamp in `value()`.
+fn pn_delta() -> impl Strategy<Value = u64> {
+    prop_oneof![0u64..32, any::<u64>()]
+}
+
+fn pn_actions() -> impl Strategy<Value = Vec<PNAction>> {
+    let action = prop_oneof![
+        (0u8..4, pn_delta()).prop_map(|(node, delta)| PNAction::Increment { node, delta }),
+        (0u8..4, pn_delta()).prop_map(|(node, delta)| PNAction::Decrement { node, delta }),
+    ];
+    prop::collection::vec(action, 0..24)
+}
+
+fn build_pncounter(actions: &[PNAction]) -> PNCounter {
+    let mut counter = PNCounter::new();
+    for action in actions {
+        match action {
+            PNAction::Increment { node, delta } => {
+                counter.increment(&NodeId::new(format!("node-{node}")), *delta);
+            }
+            PNAction::Decrement { node, delta } => {
+                counter.decrement(&NodeId::new(format!("node-{node}")), *delta);
+            }
+        }
+    }
+    counter
+}
+
+// `PNCounter` does not implement `PartialEq`, so compare its value and per-node slots.
+fn pncounter_state(counter: &PNCounter) -> (i64, BTreeMap<String, (u64, u64)>) {
+    let slots = counter
+        .nodes()
+        .map(|id| {
+            let node = NodeId::new(id);
+            let slot = (counter.positive_for(&node), counter.negative_for(&node));
+            (id.to_string(), slot)
+        })
+        .collect();
+    (counter.value(), slots)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(PROPERTY_CASES))]
 
@@ -324,5 +371,32 @@ proptest! {
         let forward = apply_rga_events(&events);
         let reverse = apply_rga_events(events.iter().rev());
         prop_assert_eq!(forward, reverse);
+    }
+
+    #[test]
+    fn pncounter_obeys_merge_laws(
+        a_actions in pn_actions(),
+        b_actions in pn_actions(),
+        c_actions in pn_actions(),
+    ) {
+        let a = build_pncounter(&a_actions);
+        let b = build_pncounter(&b_actions);
+        let c = build_pncounter(&c_actions);
+
+        let ab = a.merged_with(&b);
+        let ba = b.merged_with(&a);
+        prop_assert_eq!(pncounter_state(&ab), pncounter_state(&ba));
+
+        let left = a.merged_with(&b).merged_with(&c);
+        let right = a.merged_with(&b.merged_with(&c));
+        prop_assert_eq!(pncounter_state(&left), pncounter_state(&right));
+
+        let mut idempotent = a.clone();
+        idempotent.merge(&a);
+        prop_assert_eq!(pncounter_state(&idempotent), pncounter_state(&a));
+
+        let json = a.to_json()?;
+        let restored = PNCounter::from_json(&json)?;
+        prop_assert_eq!(pncounter_state(&restored), pncounter_state(&a));
     }
 }
