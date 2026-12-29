@@ -5,15 +5,14 @@ description: Numax vision, architecture and principles.
 
 
 > **Note**
-> This whitepaper describes **v0.1.5**, the latest stable Numax version.
+> This whitepaper describes **v0.1.8**, the latest stable Numax version.
 > Compared to previous drafts, most of the `TODO`s have been resolved based on the code present in the repository. What remains open is explicitly labeled as *(Planned)* and tracked in the roadmap.
 >
 > **Status labels (consistent with the code):**
 > - **(Implemented)**: present in the code, working and covered by tests.
 > - **(Prototype)**: partially present; internal wiring or critical paths already verified, but not yet production-ready.
 > - **(Planned)**: foreseen in the roadmap, not yet implemented.
->
-> **Version reference**: `v0.1.5` - the Peer Discovery: Foundations release for controlled, non-critical workloads. It adds static, bootstrap, mDNS, DNS-SRV and file discovery while retaining authenticated node management, persistent module registration, bounded one-shot execution through HTTP, and the versioning, profiling and supply-chain foundations of earlier releases.
+
 >
 > **Reference roadmap:** future work is tracked by release line and milestone in [Roadmap](/numax/roadmap/).
 
@@ -63,8 +62,12 @@ The architecture is based on three and only three components:
 2. **Local embedded key/value datastore** *(Implemented)*
    Based on `sled`. State lives next to the computation: low latency, no external dependencies, native offline operation.
 
-3. **Distributed state synchronization via CRDT + gossip** *(Prototype)*
-   Automatic replication between nodes, without centralized coordination, without distributed locks, with convergence guaranteed by the mathematical properties of CRDTs.
+3. **Distributed state synchronization via CRDT + gossip** *(Implemented)*
+   Nodes apply changes locally and exchange CRDT updates without a central coordinator. Replicas converge when they receive the same updates.
+
+A guest can run once, react to events or serve a web application. The node
+owns the datastore and peer connections, so an operator can replace a
+reactive guest without restarting replication.
 
 Numax is not a container, not an orchestrator, not a distributed database. It is a runtime: the minimum unit needed to execute distributed logic carrying state and synchronization with it.
 
@@ -132,7 +135,7 @@ Numax integrates three components, and only three:
 
 1. execution of WASM modules in a sandbox *(Implemented)*
 2. always-available local datastore *(Implemented)*
-3. distributed state synchronization *(Prototype)*
+3. distributed state synchronization *(Implemented)*
 
 Everything else belongs to upper layers or external tools. The runtime stays intentionally minimal: this is a choice, not a missing feature.
 
@@ -152,7 +155,7 @@ This reduces environment-specific configurations, platform dependencies and cond
 The runtime assumes that state must:
 
 - be **local**, to guarantee speed and resilience;
-- be **replicable**, to guarantee distribution *(Prototype)*.
+- be **replicable** through explicit CRDT operations, unlike ordinary local key/value writes.
 
 The datastore is therefore integrated into the runtime and does not depend on external components. The computation does not travel to the state: the state is already there.
 
@@ -172,11 +175,12 @@ The network is considered fallible by nature. Disconnections, latency and reconn
 
 ### 4.1 Main components
 
-Numax is composed of six Rust crates organized in a workspace:
+The Rust workspace separates the following responsibilities:
 
 | Crate | Status | Responsibility |
 |-------|--------|----------------|
 | **nx-core** | *Implemented* | WASM runtime (Wasmtime), sandboxing, host API, SyncManager orchestration |
+| **nx-api** | *Implemented* | Application HTTP adapter and separate authenticated Management API |
 | **nx-store** | *Implemented* | Persistent local key/value datastore (sled) |
 | **nx-sync** | *Implemented* | Pure CRDT data structures, operations and node identity |
 | **nx-net** | *Implemented* | TCP networking, message protocol, TLS 1.3 + mTLS |
@@ -187,7 +191,7 @@ The separation keeps responsibilities clear and allows components to evolve inde
 
 ### 4.2 Supported environments
 
-Numax `v0.1.5` is designed to run as a native runtime on:
+Numax is designed to run as a native runtime on:
 
 - servers (x86_64, ARM64),
 - edge nodes,
@@ -204,9 +208,9 @@ CI today verifies compilation and test execution on:
 
 - **Compute**: a Numax node runs WASM modules in a sandbox, exposing a limited set of host APIs. *(Implemented)*
 - **State**: each node maintains a persistent local key/value store based on sled. *(Implemented)*
-- **Sync**: a portion of the state can be replicated between nodes via CRDT + gossip. *(Prototype)*
-- **Consistency**: the system aims for eventual consistency; in the absence of new writes and with sufficient connectivity, all nodes converge on the same state. *(Prototype)*
-- **Fallible network**: disconnections and reconnections are normal conditions; automatic reconnect, peer health tracking, peer rotation and anti-entropy are implemented for configured peers. *(Prototype)*
+- **Sync**: CRDT updates propagate through gossip. A successful local write does not confirm remote delivery.
+- **Consistency**: replicas converge after receiving the same updates. A connected peer may still be catching up.
+- **Fallible network**: the node tracks peer health, rotates contacts and uses bounded anti-entropy to repair gaps.
 
 ### 4.4 Security model & threat model
 
@@ -250,12 +254,18 @@ High-level overview of the components and their interactions.
 
 [Mermaid source for this diagram](/numax/diagrams/concepts/runtime-architecture.mmd)
 
-The diagram shows the current direct broadcast and bounded anti-entropy path.
-K-fanout dissemination is planned, not part of this implemented architecture.
+The diagram shows the main components. For peer selection, K-fanout
+dissemination and bounded anti-entropy, see [peer discovery and replication](/numax/design/peer-discovery/).
 
 The host runtime is entirely **async, based on tokio**: WASM module execution, network I/O, store operations and CRDT operation propagation are coordinated by the same asynchronous scheduler. The **SyncManager**, implemented in `nx-core`, is the junction point between CRDT host API, local store and network: it receives the operations generated by the guest, materializes them on sled and propagates them to the active peers.
 
 ### 5.1 Numax Core - WASM Runtime *(Implemented)*
+
+A one-shot invocation ends when its entry point returns. A reactive guest
+keeps its Wasmtime `Store` across callbacks. The worker runs one callback
+at a time, so a long-running request can delay event handling. The host
+bounds execution and alternates between ready HTTP requests and events.
+See the [event model](/numax/design/event-model/).
 
 **Main responsibilities:**
 
@@ -350,7 +360,7 @@ The SDK automatically handles serialization, buffers and retries in case of `ERR
 - no explicit locking required from the caller;
 - data persistent across runtime restarts.
 
-### 5.3 Numax Sync - Distributed replication *(Implemented core, Prototype end-to-end)*
+### 5.3 Numax Sync - Distributed replication
 
 Numax Sync is responsible for replicating state between nodes. The fundamental primitives are implemented and covered by tests, including the end-to-end wiring of the SyncManager and multi-process CLI flows.
 
@@ -427,7 +437,7 @@ same end-to-end flows.
 | LWW-Map | Map with LWW semantics | *Implemented* |
 | RGA | Replicated Growable Array (sequences) | *Implemented* |
 
-### 5.4 Numax Net - Networking *(Implemented base, Prototype resilience)*
+### 5.4 Numax Net - Networking
 
 Numax Net handles communication between nodes for state synchronization.
 
@@ -447,19 +457,18 @@ data. Bincode is the default production format; JSON is selected with
 |---------|-----------|-------------|
 | `Hello` | Client → Server | Initial handshake with NodeId, protocol version, supported formats and preferred format |
 | `HelloAck` | Server → Client | Handshake confirmation with selected serialization format |
-| `PushOps` / `PullSince` | Bidirectional | Legacy public codec helpers; the development sync path uses sequenced history instead |
+| `PushOps` / `PullSince` | Bidirectional | Legacy public codec helpers; replication uses sequenced history instead |
 | `PushOpsAck` | Bidirectional | Legacy acknowledgement variant; the current sync path does not use it to confirm receipt or durability |
 | `Ping` / `Pong` | Bidirectional | Transport keepalive; not a correlated membership probe |
 | `History` | Bidirectional | Sequenced pushes, summaries, replay and bounded baseline recovery |
 | `ControlHello` / `ControlAck` | One-shot RPC | Independent membership exchange and correlated direct/indirect probing |
 | `BootstrapHello` / `BootstrapAck` | One-shot RPC | Bounded endpoint discovery; candidates require a separate admission handshake |
 
-**Protocol versioning:** the development checkout uses `PROTOCOL_VERSION = 9`;
-the v0.1.5 wire contract was version `5`. Peers exchange the version during
+**Protocol versioning:** peers exchange their wire protocol version during
 handshake and reject mismatches before admission or CRDT exchange. See
 [wire versioning](/numax/design/wire-versioning/) for the compatibility policy.
 
-**Current development implementation:**
+**Networking features:**
 
 - TCP, optional TLS/mTLS, identity checks and serialization negotiation;
 - bounded connections, queues, frames, byte budgets and socket deadlines;
@@ -493,6 +502,11 @@ Numax assumes a hostile network: the transport can be observed, altered or redir
 - complete channel hardening for all operational scenarios (object of work in subsequent phases).
 
 ### 5.6 Numax SDK *(Implemented)*
+
+For application HTTP, the SDK's `on_request!` macro exposes the guest
+callback. The handler borrows the request and returns an owned response.
+The host handles HTTP framing and enforces size and time limits. Serving
+requests does not grant outbound HTTP access.
 
 The SDK provides an ergonomic interface to develop WASM guest modules.
 
@@ -528,6 +542,13 @@ pub extern "C" fn run() {
 **Automatic buffer handling:** the SDK transparently handles the `ERR_BUFFER_TOO_SMALL` case by reallocating and retrying the call, so the developer never has to think about buffer sizes.
 
 ### 5.7 Numax CLI *(Implemented)*
+
+`nx run --reactive` starts an event-driven guest without an HTTP listener.
+`nx run --serve-http` explicitly grants `network.serve` and defaults to
+loopback. The guest routes requests; the application listener does not
+expose the Management API. Both modes accept `--reload-socket` to enable
+`nx reload` through a private local endpoint. See the
+[CLI reference](/numax/reference/cli/#reactive-http).
 
 The CLI is the main interface to run a Numax node.
 
@@ -595,7 +616,7 @@ nx run <module.wasm> \
 | `--peer` | Initial peer address (repeatable) |
 | `--debug-protocol` | Use JSON for the sync wire protocol instead of production bincode |
 | `--wait-before-run` | Bounded pre-run window for peer handshakes |
-| `--settle-for` | Bounded post-run window for PushOps and remote apply |
+| `--settle-for` | Bounded post-run window for replication and remote apply |
 | `--print-gcounter` | Print a final host-side GCounter value |
 | `--shutdown-timeout` | Maximum graceful shutdown duration (default 30s) |
 | `--tls-cert` / `--tls-key` / `--tls-ca` | TLS material for mTLS |
@@ -651,7 +672,8 @@ overrides during development or tests.
 
 The same limit values are the runtime defaults when no config file is provided.
 The observability endpoint is opt-in: without `--observability-listen` or
-`[observability].listen`, no HTTP endpoint is opened.
+`[observability].listen`, no observability endpoint is opened. Application
+HTTP and management have separate listeners.
 
 The endpoint exposes:
 
@@ -666,17 +688,17 @@ operation counts, connected peers, last sync latency, sync errors,
 observability request/error counters, peer connect/disconnect counters,
 broadcast batch/op counters and local store size.
 
-### 5.8 Topology: epidemic gossip *(Prototype)*
+### 5.8 Topology: epidemic gossip
 
 Numax does not assume a ring topology (e.g. `n1→n2→n3→…`): it would be fragile, the failure of one node would break the chain.
 
 The model is **peer-to-peer with gossip**:
 
-- each node maintains active connections to a subset of peers (fanout **K**);
-- updates (CRDT operations) propagate in an "epidemic" fashion: a node sends the update to its peers, the peers forward it to others, until the network is covered;
+- discovery supplies candidates; admission, SWIM/Lifeguard membership and transport connectivity are distinct;
+- K-fanout limits dissemination to selected peers rather than broadcasting every update to every connection;
 - each operation has a unique identifier (`OpId`) to **deduplicate** and prevent loops.
 
-The approach scales better than full-mesh and remains resilient in the presence of temporary disconnections. Full integration of dynamic fanout is in progress.
+Rotating contacts and bounded anti-entropy complement gossip when a peer misses updates.
 
 ### 5.9 Resilience: node down, intermittent network, reconnection *(Implemented)*
 
@@ -692,7 +714,7 @@ When a peer becomes unreachable:
 When a node comes back:
 
 - re-establishment of connections with known peers;
-- **anti-entropy** mechanism (`PullSince`) to recover missing updates;
+- **anti-entropy** using history summaries, sequenced replay and bounded baseline transfer to recover missing updates;
 - durable CRDT state/op-log hydration on restart;
 - persisted bounded dedup metadata to avoid recent duplicate remote operations
   after restart;
@@ -709,9 +731,13 @@ A Numax application is composed of one or more WASM modules that:
 - execute pure application logic,
 - read/write to the local datastore via host API,
 - publish and receive CRDT updates via dedicated host API,
-- (future) will make HTTP calls if explicitly permitted.
+- optionally handle inbound HTTP requests when the operator grants serving.
 
-The module must expose a `run` function with the signature:
+Reactive modules export `init` and `shutdown` and can handle remote CRDT
+operations, timers, peer transitions and direct messages. HTTP guests also
+export `memory` and `on_request`. See the [HTTP contract](/numax/design/http-serving/).
+
+A one-shot module can instead export `run` with this signature:
 
 ```rust
 #[no_mangle]
@@ -829,9 +855,13 @@ Runtime precedence is deterministic: CLI flags > `NX_*` environment variables
 
 ## 7. Test Suite
 
+The [multiprocess tests](https://github.com/GianIac/numax/blob/main/crates/nx-cli/tests/multiprocess_smoke.rs)
+exercise guest replacement at the same address and three-node todo
+convergence. These checks are distinct from measuring UI latency on a LAN.
+
 The project includes an automated test suite that covers runtime, store, CRDT, networking, host APIs, serialization and end-to-end sync flows.
 
-**Current coverage:** more than **450 test cases** across unit, integration and end-to-end flows, distributed across the workspace crates (`nx-core`, `nx-store`, `nx-sync`, `nx-net`, `nx-sdk`, `nx-cli`) and the SyncManager E2E flows. Long-running smoke/load scenarios are kept behind ignored tests or Cargo bench runners so the default suite remains fast.
+**Current coverage:** more than **1k+ test cases** across unit, integration and end-to-end flows, distributed across the workspace crates (`nx-core`, `nx-store`, `nx-sync`, `nx-net`, `nx-sdk`, `nx-cli`) and the SyncManager E2E flows. Long-running smoke/load scenarios are kept behind ignored tests or Cargo bench runners so the default suite remains fast.
 
 **Specific CRDT tests** - explicitly verify the mathematical properties:
 
@@ -850,8 +880,7 @@ The project includes an automated test suite that covers runtime, store, CRDT, n
 4. `test` - full test suite execution
 5. `build-wasm` - compilation of WASM examples
 
-**Load testing and profiling** - the reproducible load gates introduced in
-`v0.1.0` emit JSON reports for:
+**Load testing and profiling** - reproducible load tests emit JSON reports for:
 
 - single-node store throughput: 10k ops/sec for 1 hour
 - 3-node continuous sync: 1k ops/sec per node
@@ -859,7 +888,7 @@ The project includes an automated test suite that covers runtime, store, CRDT, n
 - chaos restart runner: continuous load with follower restart every 60s
 
 The reports capture throughput, p50/p95/p99 latency, convergence time and
-restart count for chaos runs. In `v0.1.2`, pull requests also run the 3-node
+restart count for chaos runs. Pull requests also run the 3-node
 sync benchmark three times and compare its median p99 latency, throughput, and
 RSS against a baseline calibrated on `main`. The comparison is blocking with
 relative thresholds and absolute floors to limit false positives from
@@ -870,7 +899,7 @@ flamegraphs with `pprof-rs` and load-phase heap profiles with `dhat`.
 
 ## 8. Use Cases
 
-The use cases below are **concretely achievable today** with the primitives of `v0.1.5`. They do not describe visions: they describe what the runtime already knows how to do with the current stable feature set.
+The examples below use the runtime's local storage, CRDT and guest execution APIs.
 
 ### 8.1 Distributed counters and metrics (example: `distributed_counter`)
 
@@ -900,9 +929,13 @@ The compute is portable across Numax nodes: the same `.wasm` module can run on a
 
 **Problem.** Applications that must work without a connection (collaborative notes, distributed configurations, field applications, maritime/aerial/rural devices) and reconcile when they come back online, without imposing manual conflict resolution.
 
-**Why Numax.** This is exactly the sweet spot of CRDTs: each node operates locally on its own store, changes propagate opportunistically, convergence is mathematically guaranteed. With PNCounter, LWW-Register, ORSet, LWW-Map and RGA available since `v0.1.0` and retained in `v0.1.5`, the model covers counters, statuses, observed-remove sets, replicated settings and ordered collaborative sequences.
+**Why Numax.** Each node can accept local updates while disconnected. CRDTs
+provide merge rules for counters, registers, sets, maps and ordered sequences.
 
-The `distributed_chat` example (today in local-only mode) represents the skeleton of this use case.
+In [Collaborative Todo](/numax/roadmap/#roadmap-v018),
+three nodes serve a browser UI backed by a replicated LWW-Map. Create a
+todo on one node, observe it on the others, then replace one guest. The
+same URL serves a different UI while the existing todos remain available.
 
 ---
 
@@ -936,21 +969,22 @@ Numax is not AI. It is one of the things that AI can, comfortably, run on top of
 
 ## 10. Limitations
 
-`v0.1.5` is the current stable release, building on the first stable `v0.1.0` line. We recognize its limits explicitly:
+- **Hot reload can interrupt HTTP briefly.** During the switch, requests may
+  receive `503` before dispatch. The host dispatches each request to at most
+  one instance and never retries it automatically. Losing the response does
+  not undo a write. Memory, globals and missed events do not transfer.
 
-- **Network resilience is still prototype-grade.** `v0.1.5` combines automatic reconnect, peer health tracking, peer rotation, anti-entropy and bounded dedup with static, bootstrap, mDNS, DNS-SRV and file discovery. SWIM membership and K-fanout gossip are implemented in the v0.1.6 development branch, whose release acceptance targets remain under validation. Local startup readiness is not peer or CRDT convergence. Recovery depends on retained operation and deduplication history, not merely on rediscovery; unrestricted lossless recovery is not guaranteed.
+- **Recovery is bounded.** Rediscovery alone cannot restore missing state. Recovery depends on available history and baseline transfer. Local startup readiness is not peer or CRDT convergence.
 - **Deduplication is bounded.** Recent duplicate remote operations are prevented across restart, but this is not an infinite causal history. Stronger guarantees would require a fuller durable op-log/causal metadata strategy.
 - **TLS/mTLS is implemented, but not yet hardened for all scenarios.** It is solid enough for controlled scenarios (dev, lab, defined deployments); the full hardening (rotation, advanced pinning, extreme hostile scenarios) continues.
 - **Observability is operational but intentionally small.** Structured logs, Prometheus-compatible metrics, health checks, a ready-made Prometheus/Grafana stack, a Grafana dashboard and PromQL examples are available. Deeper tracing and richer built-in dashboards remain future work.
-- **Wire format and Host API are versioned but still young.** `v0.1.5` uses wire protocol version `5` for bootstrap and rejects version `4` peers from `v0.1.4`. Both support Bincode (implemented with `wincode`) and JSON. This wire change does not change the persisted schema or guest ABI.
+- **Compatibility has separate boundaries.** Wire protocol, persisted schema and guest ABI evolve independently. Choosing JSON instead of Bincode does not bypass peer version checks.
 - **Available CRDTs are still expanding.** GCounter, PNCounter, LWW-Register, ORSet, LWW-Map and RGA are implemented; additional CRDT families remain future work.
 - **It does not replace complex orchestrators.** It is not designed to manage extensive clusters or highly scalable deployments with advanced scheduling.
 - **Not optimized for CPU-bound workloads.** The focus is I/O and coordination, not intensive computation.
 - **Data models must be compatible with CRDTs.** Patterns based on locks or strong distributed transactions do not map directly.
 
-These limits are not hidden weaknesses: they are the **honest perimeter** of the 0.1.5 release, which is useful today and still explicit about what remains future work.
-
-For `v0.1.5`, the [discovery contract](/numax/design/discovery-contract/)
+The [discovery contract](/numax/design/discovery-contract/)
 adds explicit freshness, lifecycle and resource boundaries: observations retain
 their timestamps across cached snapshots; anti-entropy uses active connections
 on a cadence independent of discovery churn; Numax bounds mDNS retained
@@ -972,11 +1006,15 @@ Numax proposes a unified runtime that combines:
 
 The goal is not to replicate the existing ecosystem, but **to reduce the self-imposed complexity** that today dominates distributed systems development, while preserving control over the necessary complexity of one's own domain.
 
-`v0.1.5` is the current stable Numax release. It retains the real, tested foundation established by `v0.1.0` and hardened in `v0.1.1` WASM runtime, sled store, six CRDT families, async replication, TCP networking, TLS 1.3 + mTLS, extended host APIs, modular SyncManager, explicit wire/schema versioning, typed protocol errors and offline datastore migration - and retains opt-in task, CPU and heap profiling, WASM and sync metrics, a blocking performance-regression gate, signed release checksums, SBOMs and fuzzing. The 0.1.4 additions are `nx serve`, the authenticated Management API, persistent module registration, binary-safe datastore inspection and cancellable one-shot guest execution. Version 0.1.5 adds five peer discovery providers, bounded bootstrap address exchange and wire protocol version 5, with explicit lifecycle, resource and recovery boundaries.
+The separation between guest and node makes it possible to replace application
+code while the datastore, peer transports and replication keep running.
+If compilation or export validation fails, the old guest continues serving.
+If replacement startup fails, the old guest resumes, but confirmed writes
+are not rolled back. See the [hot reload contract](/numax/design/hot-reload/).
 
 What is still missing is declared explicitly and tracked in the roadmap. Subsequent iterations will refine details, practical examples, comparisons and experimental results.
 
-**`v0.1.5` is the current stable release.** It is built on code, tests and documented limits rather than promises; `v0.1.0` remains the first stable line it evolved from.
+For changes shipped in each build, see the [release notes](https://github.com/GianIac/numax/releases).
 
 In closing, I love software and I love numax.
 
@@ -988,7 +1026,7 @@ In closing, I love software and I love numax.
 | --- | --- |
 | `Cargo.toml` | Rust workspace manifest. |
 | `crates/nx-core/` | WASM runtime, host API, discovery, membership and replication. |
-| `crates/nx-api/` | Authenticated Management API and HTTP lifecycle. |
+| `crates/nx-api/` | Application HTTP adapter and separate authenticated Management API. |
 | `crates/nx-store/` | Local sled datastore. |
 | `crates/nx-sync/` | CRDT structures and operation types. |
 | `crates/nx-net/` | Peer transport, framing and TLS/mTLS. |

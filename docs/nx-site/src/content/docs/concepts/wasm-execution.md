@@ -3,13 +3,28 @@ title: WASM execution
 description: How WebAssembly modules execute inside Numax.
 ---
 
-A Numax node runs one WASM module per invocation. The module is a portable binary compiled to the `wasm32-unknown-unknown` or `wasm32-wasip1` target. The runtime loads it, validates it, links the Host API, instantiates it and calls the entry point. This page explains exactly what happens at each step.
+A Numax guest is a portable WASM binary, typically compiled to
+`wasm32-unknown-unknown` or `wasm32-wasip1`. The runtime loads it, validates
+it, links the Host API and instantiates it. The execution mode determines
+which exports the host calls and how long the instance lives.
+
+- **One-shot** (`nx run`): call the entry point once, then drop the instance.
+- **Reactive** (`nx run --reactive`): run `init`, then dispatch
+  [event callbacks](/numax/design/event-model/) one at a time in the same
+  `Store`. On orderly stop, the host calls `shutdown`.
+- **Reactive HTTP** (`nx run --serve-http`): also dispatch
+  [HTTP requests](/numax/design/http-serving/) through `on_request`. Exporting
+  the callback alone does not open a listener.
+
+Both reactive modes support [local hot reload](/numax/design/hot-reload/).
+The replacement gets a fresh `Store`; the node keeps its datastore and
+peer connections. The walkthrough below follows a one-shot invocation.
 
 ---
 
 ## What a WASM module is in Numax
 
-A Numax module is a standard WebAssembly binary with one requirement: it must export a function named `run` or `_start` with the signature `() -> ()`.
+A one-shot module must export `run` or `_start` with the signature `() -> ()`.
 
 ```rust
 #[unsafe(no_mangle)]
@@ -191,7 +206,7 @@ The module does not get a chance to run any cleanup code after `abort`. The `Sto
 
 ## Execution is synchronous from the module's perspective
 
-The module calls host functions synchronously. From its perspective, `db::set("key", b"value")` is a blocking call that returns a result code. There are no callbacks, no futures, no async machinery visible to the guest.
+The module calls host functions synchronously. From its perspective, `db::set("key", b"value")` is a blocking call that returns a result code. This also applies inside a reactive callback: the guest does not need an async executor.
 
 The async machinery lives entirely on the host side. When a host function needs to await something (e.g. pushing an op to the sync manager's channel), Wasmtime suspends the fiber running the module, allows the tokio scheduler to run, and resumes the fiber when the operation completes. The module never observes this.
 

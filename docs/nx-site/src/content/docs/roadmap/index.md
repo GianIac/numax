@@ -24,7 +24,7 @@ description: Current status and planned versions.
 
 ## Status and goal
 
-- **Latest version**: `v0.1.6` (Peer Discovery - SWIM & Gossip K-fanout).
+- **Latest published version**: [GitHub Releases](https://github.com/GianIac/numax/releases/latest). A checked milestone does not imply a published binary.
 - **Final goal of the cycle**: stable `v0.2.0`.
 - **Philosophy of intermediate releases**: every `0.1.x` is a **stable and usable** release. Capabilities are added incrementally without sacrificing quality.
 
@@ -49,9 +49,9 @@ Unlike `v0.1.0` (declared for non-critical workloads), `v0.2.0` must guarantee:
 | [`v0.1.3`](#roadmap-v013) | Supply Chain & Fuzzing | released |
 | [`v0.1.4`](#roadmap-v014) | Management API | released |
 | [`v0.1.5`](#roadmap-v015) | Peer Discovery - Foundations | released |
-| [`v0.1.6`](#roadmap-v016) | Peer Discovery - SWIM & Gossip K-fanout | current |
-| [`v0.1.7`](#roadmap-v017) | Reactive Module Model - Events | planned |
-| [`v0.1.8`](#roadmap-v018) | Reactive Module Model - HTTP & Hot Reload | planned |
+| [`v0.1.6`](#roadmap-v016) | Peer Discovery - SWIM & Gossip K-fanout | released |
+| [`v0.1.7`](#roadmap-v017) | Reactive Module Model - Events | released |
+| [`v0.1.8`](#roadmap-v018) | Reactive Module Model - HTTP & Hot Reload | implemented |
 | [`v0.1.9`](#roadmap-v019) | Capability-Based Security | planned |
 | [`v0.1.10`](#roadmap-v0110) | Resource Quotas & Multi-tenant | planned |
 | [`v0.1.11`](#roadmap-v0111) | Op-log Compaction & Snapshots | planned |
@@ -62,7 +62,7 @@ Unlike `v0.1.0` (declared for non-critical workloads), `v0.2.0` must guarantee:
 | [`v0.2.0-rc.1`](#roadmap-v020-rc1) | Release Candidate hardening | planned |
 | [`v0.2.0`](#roadmap-v020) | **Stable - production-ready, any criticality** | final goal |
 
-> **Legend**: released = previous stable release; current = latest stable release; planned = future work; final goal = end of the cycle.
+> **Legend**: released = published milestone; implemented = code present, see release criteria below; planned = future work; final goal = end of the cycle.
 
 ---
 

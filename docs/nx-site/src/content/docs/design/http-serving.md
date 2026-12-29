@@ -3,7 +3,8 @@ title: HTTP serving for reactive modules
 description: Request routing, the Wasm callback ABI, resource limits and failure semantics for application HTTP traffic.
 ---
 
-**Status: v0.1.8 development.**
+This page describes inbound HTTP for a reactive guest. The
+[Management API](/numax/guides/management-api/) uses a separate listener.
 
 ## Serving an application
 
