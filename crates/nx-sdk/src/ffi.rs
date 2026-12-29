@@ -126,5 +126,6 @@ unsafe extern "C" {
     pub fn host_log(msg_ptr: u32, msg_len: u32);
 
     // Preferred: allows error codes.
+    #[cfg(not(test))]
     pub fn host_log_v2(msg_ptr: u32, msg_len: u32) -> i32;
 }

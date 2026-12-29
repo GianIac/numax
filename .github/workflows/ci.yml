@@ -184,6 +184,12 @@ jobs:
         run: |
           examples/guest_zig/build.sh
           node examples/guest_zig/test.mjs
+      - name: Build and test AssemblyScript guest
+        working-directory: examples/guest_assemblyscript
+        run: |
+          npm ci
+          npm run build
+          npm test
 
   cli-smoke:
     name: CLI Multi-process Smoke
