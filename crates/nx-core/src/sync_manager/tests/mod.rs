@@ -3603,7 +3603,7 @@ async fn store_reopen_waits_for_last_database_handle() {
     let store = Arc::new(NxStore::open(directory.path()).unwrap());
     let last_handle = Arc::clone(&store);
     {
-        let mut waiting = Box::pin(wait_for_store_file_release(directory.path()));
+        let mut waiting = std::pin::pin!(wait_for_store_file_release(directory.path()));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(waiting.as_mut().poll(&mut context).is_pending());
         drop(store);

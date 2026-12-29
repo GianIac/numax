@@ -57,6 +57,7 @@ mock_unexpected_host_call!(module_id(out_ptr: u32, out_cap: u32));
 mock_unexpected_host_call!(net_node_id(out_ptr: u32, out_cap: u32));
 mock_unexpected_host_call!(net_peers(out_ptr: u32, out_cap: u32));
 mock_unexpected_host_call!(event_read(ptr: u32, capacity: u32));
+mock_unexpected_host_call!(http_respond(ptr: u32, len: u32));
 mock_unexpected_host_call!(
     net_send_to(
         peer: u32,
