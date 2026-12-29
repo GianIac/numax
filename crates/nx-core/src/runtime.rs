@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow};
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
@@ -25,6 +25,46 @@ mod lifecycle;
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const NODE_ID_STORE_KEY: &[u8] = b"__nx/runtime/node_id";
 const WASM_EPOCH_INTERVAL: Duration = Duration::from_millis(10);
+const MODULE_CACHE_CAPACITY: usize = 16;
+const MODULE_CACHE_IMAGE_BYTES: usize = 64 << 20;
+
+#[derive(Default)]
+struct ModuleCache {
+    // Least recently used first. With at most 16 entries a scan avoids a second index.
+    entries: VecDeque<([u8; 32], Module)>,
+    image_bytes: usize,
+}
+
+impl ModuleCache {
+    fn image_size(module: &Module) -> usize {
+        let image = module.image_range();
+        image.end.addr() - image.start.addr()
+    }
+
+    fn get(&mut self, key: &[u8; 32]) -> Option<Module> {
+        let index = self.entries.iter().position(|(hash, _)| hash == key)?;
+        let entry = self.entries.remove(index)?;
+        let module = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(module)
+    }
+
+    fn insert(&mut self, key: [u8; 32], module: &Module, budget: usize) -> Vec<Module> {
+        let mut evicted = Vec::new();
+        let size = Self::image_size(module);
+        if size > budget {
+            return evicted;
+        }
+        while self.entries.len() >= MODULE_CACHE_CAPACITY || self.image_bytes > budget - size {
+            let (_, oldest) = self.entries.pop_front().expect("cache accounting mismatch");
+            self.image_bytes -= Self::image_size(&oldest);
+            evicted.push(oldest);
+        }
+        self.entries.push_back((key, module.clone()));
+        self.image_bytes += size;
+        evicted
+    }
+}
 
 /// Advance epochs independently of Tokio: a guest may occupy its only worker.
 struct EpochTicker {
@@ -126,7 +166,7 @@ pub(crate) struct RuntimeExecutor {
     store: Arc<NxStore>,
     metrics: Arc<RuntimeMetrics>,
     sync_handle: Option<SyncHandle>,
-    module_cache: Mutex<HashMap<[u8; 32], Module>>,
+    module_cache: Mutex<ModuleCache>,
 }
 
 pub struct Runtime {
@@ -232,7 +272,7 @@ impl Runtime {
             store: Arc::clone(&store),
             metrics: Arc::clone(&metrics),
             sync_handle: sync_handle.clone(),
-            module_cache: Mutex::new(HashMap::new()),
+            module_cache: Mutex::new(ModuleCache::default()),
         });
         let module_registry = ModuleRegistry::new(Arc::clone(&store));
 
@@ -642,24 +682,30 @@ impl RuntimeExecutor {
             .lock()
             .map_err(|_| anyhow!("module cache lock poisoned"))?
             .get(&cache_key)
-            .cloned()
         {
             return Ok((module, true));
         }
 
         let module = Module::new(&self.engine, wasm_bytes)
             .map_err(|e| anyhow!("Invalid module (compile/validate): {e}"))?;
-        self.module_cache
+        let mut cache = self
+            .module_cache
             .lock()
-            .map_err(|_| anyhow!("module cache lock poisoned"))?
-            .insert(cache_key, module.clone());
+            .map_err(|_| anyhow!("module cache lock poisoned"))?;
+        // A parallel miss may have populated this key while compilation ran unlocked.
+        if let Some(existing) = cache.get(&cache_key) {
+            return Ok((existing, false));
+        }
+        let evicted = cache.insert(cache_key, &module, MODULE_CACHE_IMAGE_BYTES);
+        drop(cache);
+        drop(evicted);
 
         Ok((module, false))
     }
 
     #[cfg(test)]
     pub(crate) fn cached_module_count(&self) -> usize {
-        self.module_cache.lock().unwrap().len()
+        self.module_cache.lock().unwrap().entries.len()
     }
 }
 
@@ -1452,6 +1498,64 @@ mod tests {
             .unwrap();
 
         assert_eq!(runtime.store.get(b"key").unwrap(), Some(b"value".to_vec()));
+    }
+
+    #[test]
+    fn module_cache_promotes_hits_and_respects_image_budget() {
+        let engine = Engine::default();
+        let module = Module::new(&engine, minimal_run_module()).unwrap();
+        let size = ModuleCache::image_size(&module);
+        let mut cache = ModuleCache::default();
+        let budget = 2 * size;
+        cache.insert([0; 32], &module, budget);
+        cache.insert([1; 32], &module, budget);
+        assert!(cache.get(&[0; 32]).is_some());
+        cache.insert([2; 32], &module, budget);
+        assert!(cache.get(&[1; 32]).is_none());
+        assert!(cache.get(&[0; 32]).is_some());
+        assert!(cache.get(&[2; 32]).is_some());
+        assert_eq!(cache.image_bytes, budget);
+
+        let oversized = Module::new(
+            &engine,
+            format!(r#"(module (data "{}"))"#, "a".repeat(budget)),
+        )
+        .unwrap();
+        assert!(ModuleCache::image_size(&oversized) > budget);
+        cache.insert([3; 32], &oversized, budget);
+        assert!(cache.get(&[3; 32]).is_none());
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.image_bytes, budget);
+    }
+
+    #[tokio::test]
+    async fn concurrent_compilations_share_one_cached_image() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(RuntimeConfig {
+            datastore_path: directory.path().into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let wasm = minimal_run_module();
+        let start = std::sync::Barrier::new(4);
+        let modules = std::thread::scope(|scope| {
+            let threads = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        runtime.executor.compile(&wasm).unwrap().0
+                    })
+                })
+                .collect::<Vec<_>>();
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(modules.iter().all(|m| Module::same(&modules[0], m)));
+        let cache = runtime.executor.module_cache.lock().unwrap();
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.image_bytes, ModuleCache::image_size(&modules[0]));
     }
 
     #[tokio::test]

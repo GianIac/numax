@@ -544,6 +544,86 @@ mod tests {
         (directory, runtime)
     }
 
+    async fn exercise_reload_cache(phases: [usize; 5]) {
+        let (_directory, mut runtime) = runtime();
+        let guest = |id: usize, init: &str, signature: &str| {
+            format!(
+                r#"(module
+                (import "nx" "http_respond" (func $reply (param i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "\01\c8\00\00\00\04\00\00\00{id:04}")
+                (func (export "init") {init})
+                (func (export "shutdown"))
+                (func (export "on_request") {signature}
+                    (drop (call $reply (i32.const 0) (i32.const 13)))))"#
+            )
+        };
+        let original = guest(0, "", "(param i32)");
+        let dispatch = runtime.start_http_guest(original.as_bytes()).await.unwrap();
+        let mut active = 0;
+        let mut sequence = 0;
+        for (phase, count) in phases.into_iter().enumerate() {
+            let started = std::time::Instant::now();
+            for i in 0..count {
+                sequence += 1;
+                let id = match phase {
+                    0 => 0,
+                    4 => i % 2,
+                    _ => sequence,
+                };
+                let candidate = match phase {
+                    2 => guest(id, "", ""),
+                    3 => guest(id, "unreachable", "(param i32)"),
+                    _ => guest(id, "", "(param i32)"),
+                };
+                let result = runtime.reload_reactive_guest(candidate.as_bytes()).await;
+                match phase {
+                    2 => assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("export validation")
+                    ),
+                    3 => assert!(result.unwrap_err().to_string().contains("startup failed")),
+                    _ => {
+                        assert!(result.unwrap().is_none());
+                        active = id;
+                    }
+                }
+                assert!(runtime.cached_module_count() <= crate::runtime::MODULE_CACHE_CAPACITY);
+                let reply = dispatch
+                    .admit(
+                        "GET",
+                        "/",
+                        &[],
+                        tokio::time::Instant::now() + STARTUP_TIMEOUT,
+                    )
+                    .unwrap()
+                    .dispatch()
+                    .await
+                    .unwrap();
+                assert_eq!(reply.response.body, format!("{active:04}").as_bytes());
+            }
+            eprintln!(
+                "phase {phase}: {count} reloads in {:?}, {} cached modules",
+                started.elapsed(),
+                runtime.cached_module_count()
+            );
+        }
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_cache_eviction_preserves_active_http_guest() {
+        exercise_reload_cache([2, 2, 17, 17, 2]).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "2,400 reloads with HTTP checks; run separately to sample resident memory"]
+    async fn reload_cache_stress() {
+        exercise_reload_cache([1000, 500, 200, 200, 500]).await;
+    }
+
     #[tokio::test]
     async fn reload_drains_active_request_without_replaying_queued_work() {
         use std::sync::{
