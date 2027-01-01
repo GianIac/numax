@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use nx_sync::{LwwMap, NodeId, ORSet, PNCounter, Rga};
+use nx_sync::{GCounter, LwwMap, NodeId, ORSet, PNCounter, Rga};
 use proptest::prelude::*;
 
 const PROPERTY_CASES: u32 = 256;
@@ -256,6 +256,38 @@ fn build_pncounter(actions: &[PNAction]) -> PNCounter {
     counter
 }
 
+#[derive(Clone, Debug)]
+enum GCAction {
+    Increment { node: u8, delta: u64 },
+}
+
+fn gc_delta() -> impl Strategy<Value = u64> {
+    prop_oneof![0u64..32, any::<u64>()]
+}
+
+fn gc_actions() -> impl Strategy<Value = Vec<GCAction>> {
+    let action = (0u8..4, gc_delta()).prop_map(|(node, delta)| GCAction::Increment { node, delta });
+    prop::collection::vec(action, 0..24)
+}
+
+fn build_gcounter(actions: &[GCAction]) -> GCounter {
+    let mut counter = GCounter::new();
+    for action in actions {
+        let GCAction::Increment { node, delta } = action;
+        counter.increment(&NodeId::new(format!("node-{node}")), *delta);
+    }
+    counter
+}
+
+// `GCounter` does not implement `PartialEq`, so compare value and per-node slots.
+fn gcounter_state(counter: &GCounter) -> (u64, BTreeMap<String, u64>) {
+    let slots = counter
+        .nodes()
+        .map(|id| (id.to_string(), counter.value_for(&NodeId::new(id))))
+        .collect();
+    (counter.value(), slots)
+}
+
 // `PNCounter` does not implement `PartialEq`, so compare its value and per-node slots.
 fn pncounter_state(counter: &PNCounter) -> (i64, BTreeMap<String, (u64, u64)>) {
     let slots = counter
@@ -371,6 +403,33 @@ proptest! {
         let forward = apply_rga_events(&events);
         let reverse = apply_rga_events(events.iter().rev());
         prop_assert_eq!(forward, reverse);
+    }
+
+    #[test]
+    fn gcounter_obeys_merge_laws(
+        a_actions in gc_actions(),
+        b_actions in gc_actions(),
+        c_actions in gc_actions(),
+    ) {
+        let a = build_gcounter(&a_actions);
+        let b = build_gcounter(&b_actions);
+        let c = build_gcounter(&c_actions);
+
+        prop_assert_eq!(
+            gcounter_state(&a.merged_with(&b)),
+            gcounter_state(&b.merged_with(&a))
+        );
+
+        let left = a.merged_with(&b).merged_with(&c);
+        let right = a.merged_with(&b.merged_with(&c));
+        prop_assert_eq!(gcounter_state(&left), gcounter_state(&right));
+
+        let mut idempotent = a.clone();
+        idempotent.merge(&a);
+        prop_assert_eq!(gcounter_state(&idempotent), gcounter_state(&a));
+
+        let json = a.to_json()?;
+        prop_assert_eq!(gcounter_state(&GCounter::from_json(&json)?), gcounter_state(&a));
     }
 
     #[test]
