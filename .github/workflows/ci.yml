@@ -26,6 +26,8 @@ jobs:
         run: |
           node scripts/check-workflow-action-pins.test.mjs
           node scripts/check-workflow-action-pins.mjs
+          node scripts/check-ci-guest-smoke.test.mjs
+          node scripts/check-ci-guest-smoke.mjs
       - name: Check advisories, licenses, bans, and sources
         uses: EmbarkStudios/cargo-deny-action@c3bbe7e4e3f7baeee1a3dd9aec0a3b2aded580fb # v2.1.1
 
@@ -176,6 +178,14 @@ jobs:
         run: |
           examples/guest_zig/build.sh
           node examples/guest_zig/test.mjs
+      - name: Build and test C guest
+        run: |
+          examples/guest_c/build.sh
+          node examples/guest_c/test.mjs
+      - name: Build and test C++ guest
+        run: |
+          examples/guest_cpp/build.sh
+          node examples/guest_cpp/test.mjs
 
   cli-smoke:
     name: CLI Multi-process Smoke
