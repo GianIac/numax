@@ -2,6 +2,8 @@
 
 set -e
 
+cd "$(dirname "$0")"
+
 if ! command -v clang >/dev/null 2>&1; then
     echo "[error] clang not found in PATH"
     exit 1
